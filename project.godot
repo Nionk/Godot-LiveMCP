@@ -14,10 +14,18 @@ config/name="Godot LiveMCP Demo"
 run/main_scene="res://demo/main_3d.tscn"
 config/features=PackedStringArray("4.4", "GL Compatibility")
 
+[autoload]
+
+GodotLiveMCP="*res://addons/godot_livemcp/runtime/bridge_entry.gd"
+
 [display]
 
 window/size/viewport_width=1280
 window/size/viewport_height=720
+
+[editor_plugins]
+
+enabled=PackedStringArray("res://addons/godot_livemcp/plugin.cfg")
 
 [input]
 
