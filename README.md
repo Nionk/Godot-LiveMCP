@@ -85,7 +85,7 @@ The MCP server automatically sends built-in `instructions` during `initialize` s
 
 | Tool | Purpose |
 | --- | --- |
-| `godot_set_view` | Configure `view_source` (`main`, `detached_3d`, `detached_2d`), `camera_mode`, orbit `preset`, pose, projection (`perspective`/`orthogonal`), FOV/ortho size, zoom, and aspect preset (`landscape_sd`, `landscape_md`, `landscape_hd`, `portrait_md`, `portrait_hd`, `square`). |
+| `godot_set_view` | Configure `view_source` (`main`, `detached_3d`, `detached_2d`), `camera_mode`, orbit `preset` (Godot `-Z` forward: `front` faces `-Z`, `back` sits behind at `+Z`), pose, projection (`perspective`/`orthogonal`), FOV/ortho size, zoom, and aspect preset (`landscape_sd`, `landscape_md`, `landscape_hd`, `portrait_md`, `portrait_hd`, `square`). |
 | `godot_look` | Capture a single JPEG frame (optional `width`, `height`, `jpeg_quality`, `view_override`) and return `ImageContent` plus metadata JSON. |
 | `godot_capture_burst` | Capture `2..9` frames spaced by `interval_ms` and return a labeled Pillow-stitched JPEG contact sheet plus metadata. |
 
@@ -95,7 +95,7 @@ The MCP server automatically sends built-in `instructions` during `initialize` s
 | --- | --- |
 | `godot_list_actions` | List project `game_actions` separately from built-in `ui_*` actions. |
 | `godot_input` | Inject tick-accurate `action`, `key`, `mouse_move`, `mouse_button`, `mouse_click`, `mouse_drag`, or `mouse_wheel` events with `press`, `release`, `tap`, `hold`, or `double_tap` modes. Blocked while paused by the user. |
-| `godot_run_sequence` | Execute an ordered multi-step input sequence with optional inline tick- or time-aligned captures (up to `9`), returning a labeled contact sheet and timeline. Blocked while paused by the user. |
+| `godot_run_sequence` | Execute an ordered multi-step input sequence with typed step schema (`type` or alias `kind`), optional inline tick- or time-aligned captures (up to `9`), `pause_after` freeze on the final tick, and synchronized `record_telemetry` (`none`, `on_capture`, `per_tick`), returning a labeled contact sheet and timeline. Blocked while paused by the user. |
 | `godot_time_control` | Run `pause`, `resume`, `set_time_scale` (`0.05..10.0`), or deterministic `step_ticks` (`1..600`, optional `capture_after`). Blocked while paused by the user. |
 
 ### Telemetry, SceneTree, Physics, and Logs (6)
@@ -113,7 +113,7 @@ The MCP server automatically sends built-in `instructions` during `initialize` s
 
 The companion serves a zero-build, token-driven dark studio viewer from `server/src/godot_livemcp/viewer/`:
 
-- **Real-time GAV1 viewport stage**: displays binary JPEG frames over `/ws/viewer` with resolution, source mode, actual FPS, active held-input keycaps, and empty/headless status states.
+- **Real-time GAV1 viewport stage**: displays binary JPEG frames over `/ws/viewer` (up to 60 FPS with 15/30/60 selector and 2-slot pipelined encoding) with resolution, source mode, actual FPS, active held-input keycaps, and empty/headless status states.
 - **Camera Peek (non-destructive)**: switch between Main, Detached 3D (with orbit presets, drag-to-orbit, and scroll-to-zoom), Detached 2D, and 16:9 / 9:16 / 1:1 aspect ratios without altering the AI agent's own camera configuration. Return anytime with **Return to Agent View**.
 - **Soft Pause / Take-Over**: clicking **Pause Agent** immediately sends `input.cancel_all` to release held virtual inputs and blocks mutating MCP tools (`godot_input`, `godot_run_sequence`, `godot_time_control`, `godot_call_method`) while keeping read-only inspection active.
 - **Snapshots and clips (no ffmpeg)**: download the latest JPEG via `/api/snapshot` or record and export animated WebP/GIF clips via Pillow through `/api/clip`.

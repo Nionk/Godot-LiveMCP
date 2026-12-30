@@ -85,7 +85,8 @@ All settings are registered under **Project > Project Settings > Godot Livemcp**
 | `godot_livemcp/network/auto_start_in_debug` | `bool` | `true` | Starts the runtime bridge automatically in debug builds. |
 | `godot_livemcp/security/allow_call_method` | `bool` | `false` | Allows `debug.call_method` RPC calls. Keep `false` unless explicitly needed. |
 | `godot_livemcp/security/allow_warp_mouse` | `bool` | `false` | Allows OS cursor warping via `Input.warp_mouse`. |
-| `godot_livemcp/capture/default_fps` | `int` | `15` | Default viewer stream FPS (`1` to `30`). |
+| `godot_livemcp/capture/default_fps` | `int` | `30` | Default viewer stream FPS (`1` to `60`). |
+| `godot_livemcp/capture/stream_max_width` | `int` | `960` | Maximum width in pixels for live `main` viewport streaming (`0` keeps native resolution; manual `godot_look` is unaffected). |
 | `godot_livemcp/capture/default_jpeg_quality` | `float` | `0.75` | Default JPEG quality (`0.3` to `0.95`). |
 | `godot_livemcp/capture/force_draw_when_unfocused` | `bool` | `false` | Forces viewport draw when unfocused so captures keep updating. |
 

@@ -19,10 +19,10 @@ Use the `godot-livemcp` MCP tools to observe, drive, and diagnose a running Godo
 
 - Use `godot_set_view` to choose the right view without altering the game's own camera:
   - `view_source="main"`: game camera plus all `CanvasLayer` HUD and UI overlays.
-  - `view_source="detached_3d"`: `orbit_3d` (presets `front`, `back`, `side_right`, `side_left`, `top`, `three_quarter`, `low_angle`, adjustable `distance` and `fov`) or `free_3d`.
+  - `view_source="detached_3d"`: `orbit_3d` (Godot `-Z` forward presets: `front` faces `-Z`, `back` sits behind at `+Z`, `side_right` at `+X`, `side_left` at `-X`, `top`, `three_quarter` front-right, `low_angle`; adjustable `distance` and `fov`) or `free_3d`.
   - `view_source="detached_2d"`: `follow_2d` or `free_2d` with adjustable `zoom`.
   - `aspect_preset`: `landscape_sd` (`640x360`), `landscape_md` (`854x480`), `landscape_hd` (`1280x720`), `portrait_md` (`540x960` 9:16), `portrait_hd` (`720x1280`), `square` (`720x720`), or custom `width`/`height` (`160..1920`).
-- **Save vision tokens:** prefer `godot_run_sequence` with `capture_interval_ticks` (or explicit `{"type": "capture"}` steps) or `godot_capture_burst(count=4, interval_ms=120)` to receive one labeled contact-sheet image instead of repeated `godot_look` calls.
+- **Save vision tokens:** prefer `godot_run_sequence` with `capture_interval_ticks` (or explicit `{"type": "capture"}` steps), `pause_after=true` (to freeze the final tick for extra angle checks), and `record_telemetry="on_capture"` or `"per_tick"` (to capture synchronized `"agent_telemetry"` metrics) rather than repeated `godot_look` calls.
 - Never call `godot_look` repeatedly on a `headless=True` session (headless returns `-32020 HEADLESS_RENDERING_UNAVAILABLE` immediately without blocking).
 
 ## Input, Physics, and Telemetry Loop

@@ -63,6 +63,7 @@ func _ready() -> void:
 	_telemetry = Telemetry.new(self)
 	for key: Variant in _telemetry_providers.keys():
 		_telemetry.register_provider(str(key), _telemetry_providers[key] as Callable)
+	_input_driver.set_telemetry_provider(_telemetry.collect_snapshot_now)
 	_view_rig.set_active_actions_provider(_input_driver.get_active_actions)
 
 	var bound_port: int = _ws_server.start(preferred_port, token, _build_auth_metadata)

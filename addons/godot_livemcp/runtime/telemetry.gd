@@ -195,6 +195,16 @@ func request_snapshot(params: Dictionary, callback: Callable) -> void:
 	})
 
 
+func collect_snapshot_now(include_performance: bool = false, include_custom: bool = true) -> Dictionary:
+	var tree: SceneTree = _get_tree()
+	if tree == null:
+		return {}
+	var snap: Dictionary = _collect_snapshot(tree, include_performance, include_custom)
+	if not include_performance:
+		snap.erase("performance")
+	return snap
+
+
 func request_physics_query(params: Dictionary, callback: Callable) -> void:
 	var tree: SceneTree = _get_tree()
 	if tree == null:

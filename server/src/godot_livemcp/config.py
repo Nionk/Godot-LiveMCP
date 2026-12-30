@@ -26,6 +26,7 @@ class ServerConfig:
     viewer_host: str = "127.0.0.1"
     viewer_port: int = 8765
     public_mjpg: bool = False
+    default_stream_fps: int = 30
     ring_buffer_frames: int = 120
     ring_buffer_max_bytes: int = 16 * 1024 * 1024
     clip_fps: int = 10

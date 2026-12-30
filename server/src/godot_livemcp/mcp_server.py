@@ -6,18 +6,180 @@ import json
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
-from typing import Any
+from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver import Image, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import TextContent
+from pydantic import BaseModel, ConfigDict, Field
 
 from godot_livemcp import __version__
+from godot_livemcp.config import GodotNotFoundError
 from godot_livemcp.discovery import SessionManifest, list_live_sessions
 from godot_livemcp.frame_buffer import FrameRingBuffer, stitch_contact_sheet
-from godot_livemcp.godot_client import GodotSessionManager
+from godot_livemcp.godot_client import (
+    GodotClientError,
+    GodotRpcError,
+    GodotSessionManager,
+)
 from godot_livemcp.pause_gate import PauseGate
 from godot_livemcp.protocol import Gav1Frame
 from godot_livemcp.web_server import ViewerWebServer
+
+ViewSource = Literal["main", "detached_3d", "detached_2d"]
+CameraMode = Literal["game_camera", "free_3d", "orbit_3d", "free_2d", "follow_2d"]
+OrbitPreset = Literal[
+    "front",
+    "back",
+    "side_right",
+    "side_left",
+    "top",
+    "three_quarter",
+    "low_angle",
+]
+ProjectionMode = Literal["perspective", "orthogonal"]
+AspectPreset = Literal[
+    "landscape_sd",
+    "landscape_md",
+    "landscape_hd",
+    "portrait_md",
+    "portrait_hd",
+    "square",
+]
+InputKind = Literal[
+    "action",
+    "key",
+    "mouse_move",
+    "mouse_button",
+    "mouse_click",
+    "mouse_drag",
+    "mouse_wheel",
+]
+InputMode = Literal["press", "release", "tap", "hold", "double_tap"]
+SequenceStepType = Literal[
+    "action",
+    "key",
+    "mouse_move",
+    "mouse_button",
+    "mouse_click",
+    "mouse_drag",
+    "mouse_wheel",
+    "capture",
+    "wait",
+]
+TelemetryRecordMode = Literal["none", "on_capture", "per_tick"]
+TimeCommand = Literal["pause", "resume", "set_time_scale", "step_ticks"]
+PhysicsSpace = Literal["3d", "2d"]
+PhysicsQueryType = Literal["raycast", "sphere", "circle"]
+LogLevel = Literal["all", "info", "warning", "error"]
+
+
+class SequenceStep(BaseModel):
+    """Single scheduled step inside godot_run_sequence."""
+
+    model_config = ConfigDict(extra="allow", populate_by_name=True)
+
+    type: SequenceStepType | None = Field(
+        default=None,
+        description=(
+            "Step type: 'action', 'key', 'mouse_move', 'mouse_button', "
+            "'mouse_click', 'mouse_drag', 'mouse_wheel', 'capture', or 'wait'."
+        ),
+    )
+    kind: SequenceStepType | None = Field(
+        default=None,
+        description="Alias for 'type' when matching godot_input syntax.",
+    )
+    at_tick: int | None = Field(
+        default=None,
+        ge=0,
+        description="Absolute physics tick offset from sequence start.",
+    )
+    delay_ms: int | float | None = Field(
+        default=None,
+        ge=0,
+        description="Cumulative delay in milliseconds after the previous step.",
+    )
+    action: str | None = Field(
+        default=None,
+        description="InputMap action name (required when type='action').",
+    )
+    key: str | None = Field(
+        default=None,
+        description="Key name such as 'W', 'Space', or 'Shift' (required when type='key').",
+    )
+    mode: InputMode | None = Field(
+        default=None,
+        description="Input actuation mode: 'press', 'release', 'tap', 'hold', or 'double_tap'.",
+    )
+    strength: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description="Analog strength 0.0..1.0 for type='action'.",
+    )
+    duration_ticks: int | None = Field(
+        default=None,
+        ge=1,
+        le=6000,
+        description="Duration in physics ticks for tap/hold/double_tap/mouse_drag/wait.",
+    )
+    duration_ms: int | None = Field(
+        default=None,
+        ge=1,
+        le=120000,
+        description="Duration in milliseconds (alternative to duration_ticks).",
+    )
+    position: list[float] | None = Field(
+        default=None,
+        description="Viewport [x, y] coordinates for mouse events.",
+    )
+    from_pos: list[float] | None = Field(
+        default=None,
+        alias="from",
+        description="Drag start [x, y] coordinates for type='mouse_drag'.",
+    )
+    to: list[float] | None = Field(
+        default=None,
+        description="Drag end [x, y] coordinates for type='mouse_drag'.",
+    )
+    delta: list[float] | None = Field(
+        default=None,
+        description="Relative [dx, dy] motion or scroll delta for mouse_move/mouse_drag/mouse_wheel.",
+    )
+    button: str | int | None = Field(
+        default=None,
+        description="Mouse button: 'left', 'right', 'middle', 'wheel_up', 'wheel_down', or 1..5.",
+    )
+    warp_mouse: bool | None = Field(
+        default=None,
+        description="Warp OS cursor (requires allow_warp_mouse=true in Project Settings).",
+    )
+    label: str | None = Field(
+        default=None,
+        description="Contact-sheet tile label (for type='capture').",
+    )
+    view_override: dict[str, Any] | None = Field(
+        default=None,
+        description="Temporary view config dict for a single capture step (e.g. {'preset': 'front'}).",
+    )
+    jpeg_quality: float | None = Field(
+        default=None,
+        ge=0.3,
+        le=0.95,
+        description="JPEG quality 0.3..0.95 for type='capture'.",
+    )
+
+
+def _format_tool_error(exc: Exception) -> str:
+    if isinstance(exc, GodotRpcError):
+        base = f"[{exc.code}] {exc.message}"
+        if isinstance(exc.data, dict):
+            extra = {k: v for k, v in exc.data.items() if k != "code"}
+            if extra:
+                return f"{base} ({json.dumps(extra, separators=(',', ':'))})"
+        return base
+    return str(exc)
 
 
 def _burst_grid_dimensions(count: int) -> tuple[int, int]:
@@ -121,7 +283,7 @@ Recommended workflow:
 1. Connect or launch: call godot_list_sessions first to see if the user already started the game from the Godot Editor (F5). If a matching session exists, call godot_connect; otherwise call godot_launch with the project path (use headless=false for visual inspection or headless=true for fast logic/telemetry checks).
 2. Human oversight: call godot_open_viewer when the user wants to watch live, peek from another camera angle, or pause agent control.
 3. Discover controls and state: call godot_list_actions, godot_scene_tree, and godot_telemetry before injecting input.
-4. Observe efficiently: use godot_set_view for detached_3d (free_3d or orbit_3d with presets front/side_right/side_left/back/top/three_quarter/low_angle, distance, fov), detached_2d (free_2d/follow_2d, zoom), or aspect_preset (landscape_md, portrait_md 9:16, square). Prefer godot_run_sequence with capture_interval_ticks or godot_capture_burst to inspect motion in one contact-sheet image rather than many single godot_look calls.
+4. Observe efficiently: use godot_set_view for detached_3d (free_3d or orbit_3d with Godot -Z forward presets: front looks at the -Z face, back sits behind at +Z, side_right at +X, side_left at -X, top, three_quarter front-right, low_angle front-low; adjustable distance and fov), detached_2d (free_2d/follow_2d, zoom), or aspect_preset (landscape_md, portrait_md 9:16, square). Prefer godot_run_sequence with capture_interval_ticks, pause_after=true (to freeze the final tick for multi-angle inspection), and record_telemetry="on_capture" or "per_tick" (to capture synchronized agent_telemetry) rather than many single godot_look calls.
 5. Deterministic physics debugging: use godot_time_control (pause, step_ticks with capture_after=true, set_time_scale, resume) paired with godot_physics_query and godot_logs.
 6. Release held inputs: whenever you send godot_input with mode="press", always send a matching mode="release" afterward (or prefer timed mode="hold"/"tap" with default wait=true).
 7. Respect human Soft Pause: if any mutating tool returns status="paused_by_user", do NOT retry mutating calls in a loop. Read-only inspection (godot_look, godot_telemetry, godot_scene_tree, godot_inspect_node, godot_physics_query, godot_logs) remains available; inform the user and wait until they click Resume in the Live Web Viewer.
@@ -155,6 +317,18 @@ def create_mcp_server(
         summary = _summarize_args(summary_args or {})
         try:
             yield tracker
+        except ToolError:
+            tracker.status = "error"
+            raise
+        except (
+            GodotRpcError,
+            GodotClientError,
+            GodotNotFoundError,
+            ValueError,
+            RuntimeError,
+        ) as exc:
+            tracker.status = "error"
+            raise ToolError(_format_tool_error(exc)) from exc
         except Exception:
             tracker.status = "error"
             raise
@@ -266,9 +440,23 @@ def create_mcp_server(
 
     @mcp.tool()
     async def godot_set_view(
-        view_source: str | None = None,
-        camera_mode: str | None = None,
-        preset: str | None = None,
+        view_source: Annotated[
+            ViewSource | None,
+            Field(description="Camera source: 'main', 'detached_3d', or 'detached_2d'."),
+        ] = None,
+        camera_mode: Annotated[
+            CameraMode | None,
+            Field(description="Camera rig mode: 'game_camera', 'free_3d', 'orbit_3d', 'free_2d', or 'follow_2d'."),
+        ] = None,
+        preset: Annotated[
+            OrbitPreset | None,
+            Field(
+                description=(
+                    "3D orbit preset using Godot -Z forward convention: 'front' (camera at -Z facing character front), "
+                    "'back' (+Z behind), 'side_right' (+X), 'side_left' (-X), 'top', 'three_quarter' (front-right), 'low_angle'."
+                )
+            ),
+        ] = None,
         target_path: str | None = None,
         target_pos: list[float] | None = None,
         position: list[float] | None = None,
@@ -279,19 +467,25 @@ def create_mcp_server(
         distance: float | None = None,
         offset: list[float] | None = None,
         follow_target_yaw: bool | None = None,
-        projection: str | None = None,
+        projection: Annotated[
+            ProjectionMode | None,
+            Field(description="3D camera projection: 'perspective' or 'orthogonal'."),
+        ] = None,
         fov: float | None = None,
         ortho_size: float | None = None,
         near: float | None = None,
         far: float | None = None,
         cull_mask: int | None = None,
         zoom: float | list[float] | None = None,
-        aspect_preset: str | None = None,
+        aspect_preset: Annotated[
+            AspectPreset | None,
+            Field(description="Aspect preset: 'landscape_sd', 'landscape_md', 'landscape_hd', 'portrait_md' (9:16), 'portrait_hd', or 'square'."),
+        ] = None,
         width: int | None = None,
         height: int | None = None,
         reset: bool = False,
     ) -> dict[str, Any]:
-        """Configure the agent camera view source, mode, orbit preset, projection, and aspect ratio."""
+        """Configure the agent camera view source, mode, orbit preset (Godot -Z forward), projection, and aspect ratio."""
         raw_params: dict[str, Any] = {
             "view_source": view_source,
             "camera_mode": camera_mode,
@@ -385,10 +579,16 @@ def create_mcp_server(
 
     @mcp.tool()
     async def godot_input(
-        kind: str,
+        kind: Annotated[
+            InputKind,
+            Field(description="Input kind: 'action', 'key', 'mouse_move', 'mouse_button', 'mouse_click', 'mouse_drag', or 'mouse_wheel'."),
+        ],
         action: str | None = None,
         key: str | None = None,
-        mode: str | None = None,
+        mode: Annotated[
+            InputMode | None,
+            Field(description="Actuation mode: 'press', 'release', 'tap', 'hold', or 'double_tap'."),
+        ] = None,
         duration_ticks: int | None = None,
         duration_ms: int | None = None,
         position: list[float] | None = None,
@@ -431,27 +631,81 @@ def create_mcp_server(
 
     @mcp.tool(structured_output=False)
     async def godot_run_sequence(
-        steps: list[dict[str, Any]],
-        capture_interval_ticks: int = 0,
-        capture_interval_ms: int = 0,
-        max_captures: int = 9,
+        steps: Annotated[
+            list[SequenceStep],
+            Field(
+                description=(
+                    "Ordered sequence steps (max 256). Each step sets 'type' (or alias 'kind'): "
+                    "action/key/mouse_*/capture/wait, scheduled by 'at_tick' or cumulative 'delay_ms' "
+                    "(or 'duration_ticks'/'duration_ms' on wait steps)."
+                )
+            ),
+        ],
+        capture_interval_ticks: Annotated[
+            int,
+            Field(ge=0, description="Automatically capture a frame every N physics ticks (0 disables)."),
+        ] = 0,
+        capture_interval_ms: Annotated[
+            int,
+            Field(ge=0, description="Automatically capture a frame every N milliseconds (0 disables)."),
+        ] = 0,
+        max_captures: Annotated[
+            int,
+            Field(ge=0, le=9, description="Maximum number of frames stitched into the contact sheet (0..9)."),
+        ] = 9,
+        pause_after: Annotated[
+            bool,
+            Field(description="If true, pause SceneTree immediately on the final physics tick so the pose stays frozen."),
+        ] = False,
+        record_telemetry: Annotated[
+            TelemetryRecordMode,
+            Field(description="Synchronized agent_telemetry recording mode: 'none', 'on_capture', or 'per_tick'."),
+        ] = "none",
+        telemetry_interval_ticks: Annotated[
+            int,
+            Field(ge=1, le=600, description="Physics tick stride when record_telemetry='per_tick'."),
+        ] = 1,
+        max_telemetry_samples: Annotated[
+            int,
+            Field(ge=1, le=600, description="Maximum per-tick telemetry samples returned when record_telemetry='per_tick'."),
+        ] = 240,
+        include_performance: Annotated[
+            bool,
+            Field(description="Include engine Performance monitors in recorded sequence telemetry."),
+        ] = False,
     ) -> list[Any]:
-        """Run an ordered input sequence with optional inline tick-aligned contact-sheet captures."""
+        """Run an ordered input sequence with optional inline captures, pause_after freeze, and synchronized agent_telemetry."""
         async with _track(
             "godot_run_sequence",
-            {"steps": len(steps), "capture_interval_ticks": capture_interval_ticks},
+            {
+                "steps": len(steps),
+                "capture_interval_ticks": capture_interval_ticks,
+                "pause_after": pause_after,
+                "record_telemetry": record_telemetry,
+            },
         ) as tracker:
             blocked = pause_gate.check_mutating_allowed("godot_run_sequence")
             if blocked is not None:
                 tracker.status = "paused_by_user"
                 return [TextContent(type="text", text=json.dumps(blocked))]
 
+            serialized_steps = [
+                step.model_dump(by_alias=True, exclude_none=True)
+                if isinstance(step, BaseModel)
+                else dict(step)
+                for step in steps
+            ]
             clamped_max = max(0, min(9, int(max_captures)))
             params: dict[str, Any] = {
-                "steps": steps,
+                "steps": serialized_steps,
                 "capture_interval_ticks": max(0, int(capture_interval_ticks)),
                 "capture_interval_ms": max(0, int(capture_interval_ms)),
                 "max_captures": clamped_max,
+                "pause_after": bool(pause_after),
+                "record_telemetry": record_telemetry,
+                "telemetry_interval_ticks": max(1, min(600, int(telemetry_interval_ticks))),
+                "max_telemetry_samples": max(1, min(600, int(max_telemetry_samples))),
+                "include_performance": bool(include_performance),
             }
             result = await session.rpc("input.run_sequence", params, timeout=30.0)
 
@@ -490,8 +744,13 @@ def create_mcp_server(
                 "frames": frame_meta_list,
                 "frame_count": len(frame_meta_list),
                 "viewer_url": web_server.viewer_url,
-                "paused": pause_gate.paused,
+                "paused": bool(result.get("paused", False)),
+                "agent_paused": pause_gate.paused,
+                "started_while_paused": bool(result.get("started_while_paused", False)),
             }
+            if "telemetry_samples" in result:
+                summary["telemetry_samples"] = result["telemetry_samples"]
+                summary["telemetry_truncated"] = bool(result.get("telemetry_truncated", False))
             if "cancelled" in result:
                 summary["cancelled"] = bool(result["cancelled"])
             if "capture_errors" in result:
@@ -508,7 +767,10 @@ def create_mcp_server(
 
     @mcp.tool(structured_output=False)
     async def godot_time_control(
-        command: str,
+        command: Annotated[
+            TimeCommand,
+            Field(description="Time command: 'pause', 'resume', 'set_time_scale', or 'step_ticks'."),
+        ],
         time_scale: float | None = None,
         ticks: int | None = None,
         capture_after: bool | None = None,
@@ -617,8 +879,14 @@ def create_mcp_server(
 
     @mcp.tool()
     async def godot_physics_query(
-        space: str,
-        query_type: str,
+        space: Annotated[
+            PhysicsSpace,
+            Field(description="Physics world space: '3d' or '2d'."),
+        ],
+        query_type: Annotated[
+            PhysicsQueryType,
+            Field(description="Query type: 'raycast' or 'sphere' (3d) / 'circle' (2d)."),
+        ],
         origin: list[float] | dict[str, float],
         target: list[float] | dict[str, float] | None = None,
         radius: float | None = None,
@@ -670,7 +938,10 @@ def create_mcp_server(
     @mcp.tool()
     async def godot_logs(
         since_id: int = 0,
-        level: str = "all",
+        level: Annotated[
+            LogLevel,
+            Field(description="Log level filter: 'all', 'info', 'warning', or 'error'."),
+        ] = "all",
         limit: int = 100,
     ) -> dict[str, Any]:
         """Fetch structured Godot 4.5+ Logger entries with 4.4 stdout/stderr fallback."""

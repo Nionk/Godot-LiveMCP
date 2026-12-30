@@ -12,6 +12,9 @@ const DEFAULT_TAP_TICKS: int = 2
 const DEFAULT_HOLD_TICKS: int = 10
 const DEFAULT_DOUBLE_TAP_GAP_TICKS: int = 4
 const DEFAULT_DRAG_TICKS: int = 8
+const MAX_TELEMETRY_SAMPLES_CAP: int = 600
+const DEFAULT_MAX_TELEMETRY_SAMPLES: int = 240
+const VALID_TELEMETRY_MODES: PackedStringArray = ["none", "on_capture", "per_tick"]
 
 const VALID_KINDS: PackedStringArray = [
 	"action",
@@ -37,6 +40,7 @@ const VALID_STEP_TYPES: PackedStringArray = [
 
 var _owner: Node = null
 var _capture_provider: Callable = Callable()
+var _telemetry_provider: Callable = Callable()
 
 var _held_actions: Dictionary = {}
 var _held_keys: Dictionary = {}
@@ -57,6 +61,10 @@ func _init(owner: Node, capture_provider: Callable = Callable()) -> void:
 
 func set_capture_provider(capture_provider: Callable) -> void:
 	_capture_provider = capture_provider
+
+
+func set_telemetry_provider(telemetry_provider: Callable) -> void:
+	_telemetry_provider = telemetry_provider
 
 
 func get_virtual_mouse_position() -> Vector2:
@@ -114,12 +122,19 @@ func cancel_all(drop_callbacks: bool = false) -> Array[String]:
 		if not drop_callbacks:
 			var seq_cb: Callable = seq.get("callback", Callable()) as Callable
 			if seq_cb.is_valid():
-				seq_cb.call(true, {
+				var cancel_tree: SceneTree = _get_tree()
+				var cancel_res: Dictionary = {
 					"ok": true,
 					"cancelled": true,
+					"paused": cancel_tree != null and cancel_tree.paused,
+					"started_while_paused": bool(seq.get("started_while_paused", false)),
 					"timeline": seq.get("timeline", []),
 					"frames": _compact_frames(seq.get("frames", []) as Array),
-				})
+				}
+				if str(seq.get("record_telemetry", "none")) == "per_tick":
+					cancel_res["telemetry_samples"] = seq.get("telemetry_samples", [])
+					cancel_res["telemetry_truncated"] = bool(seq.get("telemetry_truncated", false))
+				seq_cb.call(true, cancel_res)
 
 	var action_keys: Array = _held_actions.keys().duplicate()
 	for action_name: Variant in action_keys:
@@ -242,13 +257,61 @@ func run_sequence(params: Dictionary, callback: Callable) -> void:
 	var capture_interval_ms: int = maxi(0, _to_int(params.get("capture_interval_ms", 0), 0))
 	var max_captures: int = clampi(_to_int(params.get("max_captures", MAX_SEQUENCE_CAPTURES), MAX_SEQUENCE_CAPTURES), 0, MAX_SEQUENCE_CAPTURES)
 
+	var pause_after: bool = false
+	var raw_pause_after: Variant = params.get("pause_after", false)
+	if raw_pause_after is bool:
+		pause_after = raw_pause_after as bool
+
+	var record_telemetry: String = "none"
+	var raw_tel_mode: Variant = params.get("record_telemetry", "none")
+	if raw_tel_mode != null:
+		if not (raw_tel_mode is String):
+			if callback.is_valid():
+				callback.call(false, _make_error(
+					ERR_INVALID_INPUT,
+					"INVALID_INPUT: 'record_telemetry' must be 'none', 'on_capture', or 'per_tick'",
+					"INVALID_INPUT"
+				))
+			return
+		record_telemetry = (raw_tel_mode as String).strip_edges().to_lower()
+		if not VALID_TELEMETRY_MODES.has(record_telemetry):
+			if callback.is_valid():
+				callback.call(false, _make_error(
+					ERR_INVALID_INPUT,
+					"INVALID_INPUT: Unsupported record_telemetry '%s' (expected 'none', 'on_capture', or 'per_tick')" % record_telemetry,
+					"INVALID_INPUT"
+				))
+			return
+
+	var telemetry_interval_ticks: int = clampi(_to_int(params.get("telemetry_interval_ticks", 1), 1), 1, 600)
+	var max_telemetry_samples: int = clampi(
+		_to_int(params.get("max_telemetry_samples", DEFAULT_MAX_TELEMETRY_SAMPLES), DEFAULT_MAX_TELEMETRY_SAMPLES),
+		1,
+		MAX_TELEMETRY_SAMPLES_CAP
+	)
+	var include_performance: bool = false
+	var raw_inc_perf: Variant = params.get("include_performance", false)
+	if raw_inc_perf is bool:
+		include_performance = raw_inc_perf as bool
+
+	var tree: SceneTree = _get_tree()
+	var started_while_paused: bool = tree != null and tree.paused
+
 	if step_list.is_empty():
+		if pause_after and tree != null:
+			tree.paused = true
 		if callback.is_valid():
-			callback.call(true, {
+			var empty_res: Dictionary = {
 				"ok": true,
+				"paused": tree != null and tree.paused,
+				"started_while_paused": started_while_paused,
 				"timeline": [],
 				"frames": [],
-			})
+			}
+			if record_telemetry == "per_tick":
+				empty_res["telemetry_samples"] = []
+				empty_res["telemetry_truncated"] = false
+			callback.call(true, empty_res)
 		return
 
 	var compiled: Dictionary = _compile_sequence_steps(step_list)
@@ -275,6 +338,16 @@ func run_sequence(params: Dictionary, callback: Callable) -> void:
 		"min_end_ms": min_end_ms,
 		"active_subtasks": 0,
 		"steps_done": false,
+		"pause_after": pause_after,
+		"paused_applied": false,
+		"started_while_paused": started_while_paused,
+		"record_telemetry": record_telemetry,
+		"telemetry_interval_ticks": telemetry_interval_ticks,
+		"max_telemetry_samples": max_telemetry_samples,
+		"include_performance": include_performance,
+		"next_telemetry_tick": 0,
+		"telemetry_samples": [],
+		"telemetry_truncated": false,
 		"capture_interval_ticks": capture_interval_ticks,
 		"capture_interval_ms": capture_interval_ms,
 		"next_capture_tick": 0,
@@ -481,11 +554,27 @@ func _advance_active_sequence(elapsed_ticks: int, elapsed_ms: int) -> void:
 			var int_label: String = "t=%d" % cur_tick
 			_trigger_sequence_capture(seq, int_label, {}, 0.75)
 
+	# Per-tick synchronized telemetry sampling when requested.
+	if str(seq.get("record_telemetry", "none")) == "per_tick" and elapsed_ticks >= int(seq["next_telemetry_tick"]):
+		seq["next_telemetry_tick"] = elapsed_ticks + int(seq["telemetry_interval_ticks"])
+		var samples: Array = seq["telemetry_samples"] as Array
+		if samples.size() < int(seq["max_telemetry_samples"]):
+			var sample: Dictionary = _collect_sequence_telemetry(seq, elapsed_ticks)
+			if not sample.is_empty():
+				samples.append(sample)
+		else:
+			seq["telemetry_truncated"] = true
+
 	var all_steps_fired: bool = int(seq["next_step_idx"]) >= steps.size()
 	var past_min_end: bool = elapsed_ticks >= int(seq["min_end_tick"]) and elapsed_ms >= int(seq["min_end_ms"])
 	var no_subtasks: bool = int(seq["active_subtasks"]) <= 0
 	if all_steps_fired and past_min_end and no_subtasks:
 		seq["steps_done"] = true
+		if bool(seq.get("pause_after", false)) and not bool(seq.get("paused_applied", false)):
+			seq["paused_applied"] = true
+			var pause_tree: SceneTree = _get_tree()
+			if pause_tree != null:
+				pause_tree.paused = true
 
 
 func _trigger_sequence_capture(
@@ -502,6 +591,10 @@ func _trigger_sequence_capture(
 	var seq_gen: int = int(seq["generation"])
 	var requested_tick: int = Engine.get_physics_frames()
 	var requested_ms: int = _now_unix_ms()
+	var frame_telemetry: Dictionary = {}
+	var tel_mode: String = str(seq.get("record_telemetry", "none"))
+	if tel_mode == "on_capture" or tel_mode == "per_tick":
+		frame_telemetry = _collect_sequence_telemetry(seq, int(seq.get("elapsed_ticks", 0)))
 	var frames_arr: Array = seq["frames"] as Array
 	var slot_index: int = frames_arr.size()
 	frames_arr.append(null)
@@ -517,7 +610,7 @@ func _trigger_sequence_capture(
 			var cur_frames: Array = cur_seq["frames"] as Array
 			if ok:
 				if slot_index >= 0 and slot_index < cur_frames.size():
-					cur_frames[slot_index] = {
+					var frame_entry: Dictionary = {
 						"label": label,
 						"frame_id": int(payload.get("frame_id", 0)),
 						"width": int(payload.get("width", 0)),
@@ -526,6 +619,9 @@ func _trigger_sequence_capture(
 						"timestamp_ms": int(payload.get("timestamp_ms", requested_ms)),
 						"jpeg_base64": str(payload.get("jpeg_base64", "")),
 					}
+					if not frame_telemetry.is_empty():
+						frame_entry["telemetry"] = frame_telemetry
+					cur_frames[slot_index] = frame_entry
 			else:
 				var errors_arr: Array = cur_seq["capture_errors"] as Array
 				errors_arr.append({
@@ -557,15 +653,39 @@ func _maybe_finalize_sequence() -> void:
 	if not cb.is_valid():
 		return
 
+	var final_tree: SceneTree = _get_tree()
 	var result: Dictionary = {
 		"ok": true,
+		"paused": final_tree != null and final_tree.paused,
+		"started_while_paused": bool(seq.get("started_while_paused", false)),
 		"timeline": seq.get("timeline", []),
 		"frames": _compact_frames(seq.get("frames", []) as Array),
 	}
+	if str(seq.get("record_telemetry", "none")) == "per_tick":
+		result["telemetry_samples"] = seq.get("telemetry_samples", [])
+		result["telemetry_truncated"] = bool(seq.get("telemetry_truncated", false))
 	var cap_errors: Array = seq.get("capture_errors", []) as Array
 	if not cap_errors.is_empty():
 		result["capture_errors"] = cap_errors
 	cb.call(true, result)
+
+
+func _collect_sequence_telemetry(seq: Dictionary, elapsed_ticks: int) -> Dictionary:
+	if not _telemetry_provider.is_valid():
+		return {}
+	var inc_perf: bool = bool(seq.get("include_performance", false))
+	var raw: Variant = _telemetry_provider.call(inc_perf, true)
+	if not (raw is Dictionary):
+		return {}
+	var snap: Dictionary = (raw as Dictionary).duplicate(true)
+	snap["elapsed_ticks"] = elapsed_ticks
+	return snap
+
+
+func _get_tree() -> SceneTree:
+	if _owner == null or not is_instance_valid(_owner):
+		return null
+	return _owner.get_tree()
 
 
 static func _compact_frames(raw_frames: Array) -> Array[Dictionary]:
@@ -798,7 +918,10 @@ func _compile_sequence_steps(raw_steps: Array) -> Dictionary:
 				"INVALID_INPUT"
 			)}
 		var step_dict: Dictionary = raw as Dictionary
-		var step_type: String = str(step_dict.get("type", "")).strip_edges()
+		var raw_step_type: Variant = step_dict.get("type", null)
+		if not (raw_step_type is String) or (raw_step_type as String).strip_edges().is_empty():
+			raw_step_type = step_dict.get("kind", "")
+		var step_type: String = str(raw_step_type).strip_edges()
 		if not VALID_STEP_TYPES.has(step_type):
 			return {"ok": false, "error": _make_error(
 				ERR_INVALID_INPUT,

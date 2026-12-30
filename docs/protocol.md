@@ -118,7 +118,7 @@ All requests use `{"jsonrpc": "2.0", "id": <id>, "method": "<name>", "params": {
 | --- | --- | --- |
 | `auth` | `token`, `protocol_version?`, `client_name?`, `viewer_url?`, `force_takeover?` | Auth metadata and `capabilities` object (handshake only). |
 | `ping` | `{}` | `{ "pong": true, "physics_tick": int, "timestamp_ms": int }` |
-| `stream.set_enabled` | `enabled` (`bool`), `fps?` (`1..30`, default setting `15`), `jpeg_quality?` (`0.3..0.95`, default setting `0.75`) | `{ "stream_enabled": bool, "fps": int }` (stays `false` in `--headless`). |
+| `stream.set_enabled` | `enabled` (`bool`), `fps?` (`1..60`, default setting `30`), `jpeg_quality?` (`0.3..0.95`, default setting `0.75`) | `{ "stream_enabled": bool, "fps": int }` (stays `false` in `--headless`). |
 
 ### View Rig and Capture
 
@@ -126,7 +126,7 @@ View config keys supported by `view.set_config`, `view.set_peek`, and `view_over
 
 - `view_source`: `"main"`, `"detached_3d"`, `"detached_2d"`
 - `camera_mode`: `"game_camera"` (main), `"free_3d"` / `"orbit_3d"` (detached_3d), `"free_2d"` / `"follow_2d"` (detached_2d)
-- `preset` (3D orbit): `"front"`, `"back"`, `"side_right"`, `"side_left"`, `"top"`, `"three_quarter"`, `"low_angle"`
+- `preset` (3D orbit, Godot `-Z` forward convention): `"front"` (`yaw=180`, camera at `-Z` facing character front), `"back"` (`yaw=0`, camera at `+Z` behind character), `"side_right"` (`yaw=90`, `+X`), `"side_left"` (`yaw=-90`, `-X`), `"top"` (`yaw=0`, `pitch=89.5`), `"three_quarter"` (`yaw=145`, `pitch=28`, front-right), `"low_angle"` (`yaw=155`, `pitch=-6`, front low-angle)
 - `target_path` (`string | null`), `target_pos` (`[x,y,z]`), `position` (`[x,y,z]` or `[x,y]`), `rotation_deg`, `look_at`, `yaw_deg`, `pitch_deg` (`-90..90`), `distance` (`>= 0.1`), `offset` (`[x,y,z]`), `follow_target_yaw` (`bool`)
 - `projection`: `"perspective"` or `"orthogonal"`, `fov` (`1..179`), `ortho_size` (`>= 0.1`, alias `size`), `near` (`>= 0.001`), `far` (`>= near + 0.1`), `cull_mask` (`int | null`), `zoom` (number or `[zx, zy]`)
 - `aspect_preset`: `"landscape_sd"` (`640x360`), `"landscape_md"` (`854x480`), `"landscape_hd"` (`1280x720`), `"portrait_md"` (`540x960`), `"portrait_hd"` (`720x1280`), `"square"` (`720x720`)
@@ -146,7 +146,7 @@ View config keys supported by `view.set_config`, `view.set_peek`, and `view_over
 | --- | --- | --- |
 | `input.list_actions` | `{}` | `{ "game_actions": string[], "builtin_ui_actions": string[] }` |
 | `input.send` | `kind` (`action`, `key`, `mouse_move`, `mouse_button`, `mouse_click`, `mouse_drag`, `mouse_wheel`), `mode?` (`press`, `release`, `tap`, `hold`, `double_tap`), `action?`, `key?`, `strength?` (`0..1`), `duration_ticks?` (`1..6000`), `duration_ms?` (`1..120000`), `position?` (`[x,y]`), `from?` (`[x,y]`), `to?` (`[x,y]`), `delta?` (`[dx,dy]`), `button?` (`left`, `right`, `middle`, `wheel_up`, `wheel_down`, or `1..5`), `warp_mouse?` (`bool`), `wait?` (`bool`, default `true`) | `{ "ok": true, "completed": bool, "cancelled"?: true, "started_tick": int, "ended_tick": int \| null, "active_actions": string[] }` |
-| `input.run_sequence` | `steps` (array, max `256`; step `type` is any input `kind`, `"capture"`, or `"wait"`, scheduled by `at_tick` or cumulative `delay_ms`), `capture_interval_ticks?`, `capture_interval_ms?`, `max_captures?` (`0..9`, default `9`) | `{ "ok": true, "cancelled"?: true, "timeline": object[], "frames": object[], "capture_errors"?: object[] }` |
+| `input.run_sequence` | `steps` (array, max `256`; step `type` or alias `kind` is any input kind, `"capture"`, or `"wait"`, scheduled by `at_tick`, cumulative `delay_ms`, or `duration_ticks`/`duration_ms` on `wait`), `capture_interval_ticks?`, `capture_interval_ms?`, `max_captures?` (`0..9`, default `9`), `pause_after?` (`bool`, default `false`: pauses `SceneTree` on final physics tick), `record_telemetry?` (`"none"` \| `"on_capture"` \| `"per_tick"`, default `"none"`), `telemetry_interval_ticks?` (`1..600`, default `1`), `max_telemetry_samples?` (`1..600`, default `240`), `include_performance?` (`bool`, default `false`) | `{ "ok": true, "paused": bool, "started_while_paused": bool, "cancelled"?: true, "timeline": object[], "frames": object[], "telemetry_samples"?: object[], "telemetry_truncated"?: bool, "capture_errors"?: object[] }` |
 | `input.cancel_all` | `{}` | `{ "released": string[] }`. Releases all held actions, keys, and mouse buttons and cancels active timed tasks/sequences. Also invoked automatically on disconnect. |
 | `time.control` | `command`: `"pause"`, `"resume"`, `"set_time_scale"` (`time_scale`: finite `> 0`, clamped `0.05..10.0`), or `"step_ticks"` (`ticks`: int `1..600`, `capture_after?`: bool default `true`) | `{ "paused": bool, "time_scale": float, "physics_tick": int, "started_tick"?: int, "ended_tick"?: int, "stepped_ticks"?: int, "frame"?: object, "frame_error"?: object }` |
 
@@ -279,6 +279,7 @@ On auth success, the server sends:
   "godot_version": "4.7.2.stable",
   "paused": false,
   "peek_active": false,
+  "stream_fps": 30,
   "recording": false,
   "clip_fps": 10,
   "clip_max_seconds": 10,
@@ -301,6 +302,7 @@ Inbound client JSON messages (`type`):
 | `record_stop` | none | Stops recording and broadcasts `event.recording_status` with `ready`. |
 | `request_telemetry` | none | Queries `telemetry.snapshot` (`snapshot_at_physics_end: false`) and replies with `event.telemetry`. |
 | `request_logs` | none | Queries `logs.get` (falling back to process logs + history) and replies with `event.logs_snapshot`. |
+| `set_stream_fps` | `fps` (`int`, `1..60`) | Updates live viewer stream FPS, applies `stream.set_enabled(true, fps=...)` when connected, and broadcasts `event.viewer_status` with `stream_fps`. |
 
 Outbound server messages:
 

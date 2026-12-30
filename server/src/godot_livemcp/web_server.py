@@ -105,6 +105,7 @@ class ViewerWebServer:
         self._ws_clients: dict[web.WebSocketResponse, _WsClientState] = {}
         self._mjpg_clients: set[asyncio.Queue[bytes | None]] = set()
         self._stream_active_requested = False
+        self._stream_fps: int = max(1, min(60, int(config.default_stream_fps)))
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._stopping = False
         self._peek_lock = asyncio.Lock()
@@ -561,6 +562,7 @@ class ViewerWebServer:
                 "godot_version": str(session_info.get("godot_version", "")),
                 "paused": self._pause_gate.paused,
                 "peek_active": self._pause_gate.peek_active,
+                "stream_fps": self._stream_fps,
                 "recording": self._recording,
                 "clip_fps": self._config.clip_fps,
                 "clip_max_seconds": self._config.clip_max_seconds,
@@ -639,6 +641,8 @@ class ViewerWebServer:
             self._schedule_task(self._handle_request_telemetry(client))
         elif msg_type == "request_logs":
             self._schedule_task(self._handle_request_logs(client))
+        elif msg_type == "set_stream_fps":
+            self._schedule_task(self._handle_set_stream_fps(client, data.get("fps")))
 
     def _start_recording_state(self) -> None:
         self._recording_frames = []
@@ -802,6 +806,28 @@ class ViewerWebServer:
             separators=(",", ":"),
         )
         client.enqueue_text(payload)
+
+    async def _handle_set_stream_fps(self, client: _WsClientState, raw_fps: Any) -> None:
+        if isinstance(raw_fps, bool) or not isinstance(raw_fps, (int, float)):
+            client.enqueue_text(json.dumps({"type": "error", "error": "Invalid stream fps value"}))
+            return
+        fps_val = int(raw_fps)
+        if fps_val < 1 or fps_val > 60:
+            client.enqueue_text(json.dumps({"type": "error", "error": "Stream fps must be between 1 and 60"}))
+            return
+        self._stream_fps = fps_val
+        if self.has_stream_clients and self._session.is_connected:
+            await self._safe_set_stream_enabled(True)
+        self.broadcast_event(
+            {
+                "method": "event.viewer_status",
+                "params": {
+                    "paused": self._pause_gate.paused,
+                    "peek_active": self._pause_gate.peek_active,
+                    "stream_fps": self._stream_fps,
+                },
+            }
+        )
 
     async def _handle_pause_agent(self, client: _WsClientState) -> None:
         async with self._pause_lock:
@@ -1066,7 +1092,7 @@ class ViewerWebServer:
 
     async def _safe_set_stream_enabled(self, enabled: bool) -> None:
         try:
-            await self._session.set_stream_enabled(enabled)
+            await self._session.set_stream_enabled(enabled, fps=self._stream_fps)
         except (GodotClientError, GodotRpcError) as exc:
             logger.debug("set_stream_enabled(%s) failed: %s", enabled, exc)
 

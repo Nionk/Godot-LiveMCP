@@ -154,7 +154,7 @@ class GodotSessionManager:
         self._session_info: dict[str, Any] | None = None
 
         self._stream_enabled: bool = False
-        self._stream_fps: int = 15
+        self._stream_fps: int = max(1, min(60, int(config.default_stream_fps)))
         self._stream_quality: float = 0.75
 
         self._process_logs: deque[dict[str, Any]] = deque(maxlen=_MAX_PROCESS_LOGS)
@@ -414,12 +414,14 @@ class GodotSessionManager:
     async def set_stream_enabled(
         self,
         enabled: bool,
-        fps: int = 15,
-        jpeg_quality: float = 0.75,
+        fps: int | None = None,
+        jpeg_quality: float | None = None,
     ) -> None:
         self._stream_enabled = bool(enabled)
-        self._stream_fps = max(1, min(30, int(fps)))
-        self._stream_quality = max(0.3, min(0.95, float(jpeg_quality)))
+        if fps is not None:
+            self._stream_fps = max(1, min(60, int(fps)))
+        if jpeg_quality is not None:
+            self._stream_quality = max(0.3, min(0.95, float(jpeg_quality)))
         if not self.is_connected:
             return
         await self.rpc(

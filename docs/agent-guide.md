@@ -60,10 +60,16 @@ Use `godot_run_sequence` to execute smooth multi-step actions inside Godot's `_p
       {"type": "action", "action": "move_right", "mode": "release"}
     ],
     "capture_interval_ticks": 6,
-    "max_captures": 6
+    "max_captures": 6,
+    "pause_after": true,
+    "record_telemetry": "on_capture"
   }
 }
 ```
+
+- Set `pause_after: true` when you want the physics world to freeze on the exact final tick so you can inspect the pose from other angles (`godot_set_view` + `godot_look`) without time drifting away. Call `godot_time_control(command="resume")` when finished.
+- Set `record_telemetry: "on_capture"` to attach synchronized `"agent_telemetry"` provider snapshots to every frame in `frames`, or `record_telemetry: "per_tick"` (with optional `telemetry_interval_ticks` and `max_telemetry_samples`) to capture a tick-by-tick numeric series.
+- Step objects accept `type` (or alias `kind`) for `action`, `key`, `mouse_move`, `mouse_button`, `mouse_click`, `mouse_drag`, `mouse_wheel`, `capture`, or `wait`.
 
 For single timed holds with deterministic completion (`wait=true` is the default):
 
@@ -103,7 +109,7 @@ Use `godot_set_view` with `detached_3d` and `orbit_3d`:
 
 - **Zoom in / out by distance:** lower `distance` (e.g. `10.5` -> `5.5` -> `2.1`).
 - **Optical telephoto zoom:** lower `fov` (e.g. `60.0` -> `24.0`).
-- **Switch angles cleanly:** set `preset` to `front`, `back`, `side_right`, `side_left`, `top`, `three_quarter`, or `low_angle` (or explicit `yaw_deg`, `pitch_deg`, `offset`, `follow_target_yaw=true`).
+- **Switch angles cleanly (Godot `-Z` forward convention):** `front` places the camera on the `-Z` side looking at the character's front face, `back` sits behind at `+Z`, `side_right` at `+X`, `side_left` at `-X`, `three_quarter` at front-right (`+X, -Z`), `low_angle` at front-low, and `top` overhead (or pass explicit `yaw_deg`, `pitch_deg`, `offset`, `follow_target_yaw=true`).
 - **2D camera zoom:** set `view_source="detached_2d"`, `camera_mode="follow_2d"`, `target_path="/root/Main2D/Player2D"`, and vary `zoom` (`0.6` wide -> `1.2` normal -> `2.5` close-up).
 
 ### Recipe C: Vertical Mobile `9:16` Layout and Character Check

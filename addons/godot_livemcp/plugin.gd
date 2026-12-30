@@ -70,10 +70,17 @@ func _register_project_settings() -> void:
 	)
 	_ensure_setting(
 		"godot_livemcp/capture/default_fps",
-		15,
+		30,
 		TYPE_INT,
 		PROPERTY_HINT_RANGE,
-		"1,30,1"
+		"1,60,1"
+	)
+	_ensure_setting(
+		"godot_livemcp/capture/stream_max_width",
+		960,
+		TYPE_INT,
+		PROPERTY_HINT_RANGE,
+		"0,1920,16"
 	)
 	_ensure_setting(
 		"godot_livemcp/capture/default_jpeg_quality",

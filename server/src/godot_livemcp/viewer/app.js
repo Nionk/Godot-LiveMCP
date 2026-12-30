@@ -7,12 +7,12 @@
   var RECONNECT_MAX_DELAY = 3000;
 
   var ORBIT_PRESET_ANGLES = {
-    front: { yaw_deg: 0, pitch_deg: 10 },
+    front: { yaw_deg: 180, pitch_deg: 10 },
     side_right: { yaw_deg: 90, pitch_deg: 10 },
     side_left: { yaw_deg: -90, pitch_deg: 10 },
-    back: { yaw_deg: 180, pitch_deg: 10 },
+    back: { yaw_deg: 0, pitch_deg: 10 },
     top: { yaw_deg: 0, pitch_deg: 85 },
-    three_quarter: { yaw_deg: 35, pitch_deg: 28 }
+    three_quarter: { yaw_deg: 145, pitch_deg: 28 }
   };
 
   var ASPECT_LABELS = {
@@ -121,10 +121,14 @@
     clipMaxSeconds: 10,
     viewSource: "main",
     aspectPreset: "landscape_md",
+    streamFps: 30,
     orbitPreset: "three_quarter",
-    orbit: { yaw_deg: 35, pitch_deg: 28, distance: 7.0 },
+    orbit: { yaw_deg: 145, pitch_deg: 28, distance: 7.0 },
     cam2d: { x: 0, y: 0, zoom: 1.0 },
     activeActions: [],
+    lastActiveActionsKey: "",
+    lastViewControlsKey: "",
+    lastMetaUiUpdateAt: 0,
     frameCount: 0,
     physicsTick: 0,
     lastFrameMeta: null,
@@ -397,6 +401,21 @@
       orbitBtns[0].setAttribute("tabindex", "0");
     }
 
+    var fpsBtns = document.querySelectorAll("[data-stream-fps]");
+    var anyFpsMatch = false;
+    for (var f = 0; f < fpsBtns.length; f++) {
+      var fbtn = fpsBtns[f];
+      var fmatch = Number(fbtn.getAttribute("data-stream-fps")) === state.streamFps;
+      if (fmatch) {
+        anyFpsMatch = true;
+      }
+      fbtn.setAttribute("aria-checked", fmatch ? "true" : "false");
+      fbtn.setAttribute("tabindex", fmatch ? "0" : "-1");
+    }
+    if (!anyFpsMatch && fpsBtns.length > 0) {
+      fpsBtns[0].setAttribute("tabindex", "0");
+    }
+
     if (els.orbitRow) {
       els.orbitRow.hidden = state.viewSource !== "detached_3d";
     }
@@ -431,14 +450,20 @@
   }
 
   function updateActiveInputsHud(actions) {
-    state.activeActions = Array.isArray(actions) ? actions : [];
+    var nextActions = Array.isArray(actions) ? actions : [];
+    var key = nextActions.join("\u0000");
+    if (key === state.lastActiveActionsKey) {
+      return false;
+    }
+    state.lastActiveActionsKey = key;
+    state.activeActions = nextActions;
     if (!els.activeInputsHud || !els.activeInputsKeys) {
-      return;
+      return true;
     }
     if (state.activeActions.length === 0) {
       els.activeInputsHud.hidden = true;
       els.activeInputsKeys.textContent = "";
-      return;
+      return true;
     }
     els.activeInputsKeys.textContent = "";
     for (var i = 0; i < state.activeActions.length; i++) {
@@ -448,6 +473,7 @@
       els.activeInputsKeys.appendChild(kbd);
     }
     els.activeInputsHud.hidden = false;
+    return true;
   }
 
   function renderFrameMeta(meta) {
@@ -919,10 +945,12 @@
         ctx.drawImage(bitmap, 0, 0);
         bitmap.close();
 
+        var prevMinimized = state.windowMinimized;
         state.frameCount += 1;
         state.physicsTick = parsed.physicsTick;
         state.lastFrameMeta = parsed.meta;
         state.windowMinimized = Boolean(parsed.meta && parsed.meta.window_minimized);
+        var minimizedChanged = state.windowMinimized !== prevMinimized;
         if (parsed.meta && parsed.meta.view_source) {
           state.viewSource = parsed.meta.view_source;
         }
@@ -935,22 +963,33 @@
           state.orbitPreset = parsed.meta.preset || null;
         }
 
+        var wasHasFrame = els.canvas.dataset.hasFrame === "true";
         els.canvas.dataset.hasFrame = "true";
-        if (els.footerFrames) {
-          els.footerFrames.textContent = "Frames " + state.frameCount;
-        }
-        if (els.footerTick) {
-          els.footerTick.textContent = "Tick " + state.physicsTick;
-        }
-        if (els.telemetryTickBadge) {
-          els.telemetryTickBadge.textContent = "Tick " + state.physicsTick;
+        var actionsChanged = updateActiveInputsHud(parsed.meta && parsed.meta.active_actions);
+
+        var controlsKey = state.viewSource + "|" + state.aspectPreset + "|" + String(state.orbitPreset) + "|" + String(state.streamFps);
+        var controlsChanged = controlsKey !== state.lastViewControlsKey;
+        if (controlsChanged) {
+          state.lastViewControlsKey = controlsKey;
+          updateViewControlsUi();
         }
 
-        updateActiveInputsHud(parsed.meta && parsed.meta.active_actions);
-        updateReadoutFromMeta(parsed.width || els.canvas.width, parsed.height || els.canvas.height, parsed.meta);
-        renderFrameMeta(parsed.meta);
-        updateViewControlsUi();
-        updateStatusUi();
+        var nowMs = Date.now();
+        if (!wasHasFrame || controlsChanged || actionsChanged || minimizedChanged || (nowMs - state.lastMetaUiUpdateAt) >= 200) {
+          state.lastMetaUiUpdateAt = nowMs;
+          if (els.footerFrames) {
+            els.footerFrames.textContent = "Frames " + state.frameCount;
+          }
+          if (els.footerTick) {
+            els.footerTick.textContent = "Tick " + state.physicsTick;
+          }
+          if (els.telemetryTickBadge) {
+            els.telemetryTickBadge.textContent = "Tick " + state.physicsTick;
+          }
+          updateReadoutFromMeta(parsed.width || els.canvas.width, parsed.height || els.canvas.height, parsed.meta);
+          renderFrameMeta(parsed.meta);
+          updateStatusUi();
+        }
       })
       .catch(function () {
         showToast("Frame decode error", true);
@@ -1316,6 +1355,17 @@
       sendPeekConfig({ aspect_preset: ap });
     };
 
+    var handleStreamFpsClick = function (btn) {
+      var rawFps = Number(btn.getAttribute("data-stream-fps"));
+      if (!Number.isFinite(rawFps) || rawFps < 1 || rawFps > 60) {
+        return;
+      }
+      state.streamFps = Math.round(rawFps);
+      state.lastViewControlsKey = "";
+      updateViewControlsUi();
+      sendWs({ type: "set_stream_fps", fps: state.streamFps });
+    };
+
     var handleOrbitClick = function (btn) {
       var preset = btn.getAttribute("data-orbit-preset");
       if (!preset) {
@@ -1346,6 +1396,12 @@
       });
     });
 
+    document.querySelectorAll("[data-stream-fps]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        handleStreamFpsClick(btn);
+      });
+    });
+
     document.querySelectorAll("[data-orbit-preset]").forEach(function (btn) {
       btn.addEventListener("click", function () {
         handleOrbitClick(btn);
@@ -1354,6 +1410,7 @@
 
     bindRovingGroup('[data-roving-group="view-source"]', '[role="radio"]', handleViewSourceClick);
     bindRovingGroup('[data-roving-group="aspect"]', '[role="radio"]', handleAspectClick);
+    bindRovingGroup('[data-roving-group="stream-fps"]', '[role="radio"]', handleStreamFpsClick);
     bindRovingGroup('[data-roving-group="orbit"]', '[role="radio"]', handleOrbitClick);
     bindRovingGroup('[data-roving-group="inspector-tabs"]', '[role="tab"]', function (tab) {
       activateTab(tab.id, false);
@@ -1516,6 +1573,10 @@
       if (typeof p.peek_active === "boolean") {
         state.peekActive = p.peek_active;
       }
+      if (typeof p.stream_fps === "number") {
+        state.streamFps = p.stream_fps;
+        state.lastViewControlsKey = "";
+      }
       var eff = p.effective_config || p.peek_config;
       if (eff && typeof eff === "object") {
         if (eff.view_source) {
@@ -1662,6 +1723,10 @@
         state.headless = Boolean(msg.headless);
         state.paused = Boolean(msg.paused);
         state.peekActive = Boolean(msg.peek_active);
+        if (typeof msg.stream_fps === "number") {
+          state.streamFps = msg.stream_fps;
+        }
+        state.lastViewControlsKey = "";
         state.recording = Boolean(msg.recording);
         state.sessionName = String(msg.project_name || "");
         state.rendererName = String(msg.renderer || "");

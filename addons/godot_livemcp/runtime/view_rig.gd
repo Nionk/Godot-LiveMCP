@@ -7,9 +7,12 @@ const ERR_HEADLESS_RENDERING: int = -32020
 const ERR_CAPTURE_FAILED: int = -32021
 const ERR_INVALID_VIEW_CONFIG: int = -32022
 
-const DEFAULT_FPS: int = 15
+const DEFAULT_FPS: int = 30
 const MIN_FPS: int = 1
-const MAX_FPS: int = 30
+const MAX_FPS: int = 60
+const DEFAULT_STREAM_MAX_WIDTH: int = 960
+const MAX_STREAM_ENCODE_JOBS: int = 2
+const TIMER_PHASE_TOLERANCE_MS: float = 2.0
 const DEFAULT_JPEG_QUALITY: float = 0.75
 const MIN_JPEG_QUALITY: float = 0.3
 const MAX_JPEG_QUALITY: float = 0.95
@@ -20,7 +23,7 @@ const DEFAULT_DETACHED_HEIGHT: int = 480
 const MIN_WARMUP_FRAMES: int = 2
 const CAPTURE_TIMEOUT_MS: int = 5000
 const MINIMIZED_READBACK_DELAY_MS: int = 250
-const FORCE_DRAW_INTERVAL_MS: int = 66
+const FORCE_DRAW_INTERVAL_MS: int = 33
 
 const CANVAS_LAYER_NOTE: String = "CanvasLayer overlays remain on main viewport"
 
@@ -33,14 +36,16 @@ const ASPECT_PRESETS: Dictionary = {
 	"square": Vector2i(720, 720),
 }
 
+# Godot -Z forward convention: front places camera at -Z looking at the character's face,
+# back sits behind at +Z, side_right at +X, side_left at -X, three_quarter at front-right (+X, -Z).
 const ORBIT_PRESETS: Dictionary = {
-	"front": {"yaw_deg": 0.0, "pitch_deg": 10.0},
-	"back": {"yaw_deg": 180.0, "pitch_deg": 10.0},
+	"front": {"yaw_deg": 180.0, "pitch_deg": 10.0},
+	"back": {"yaw_deg": 0.0, "pitch_deg": 10.0},
 	"side_right": {"yaw_deg": 90.0, "pitch_deg": 10.0},
 	"side_left": {"yaw_deg": -90.0, "pitch_deg": 10.0},
 	"top": {"yaw_deg": 0.0, "pitch_deg": 89.5},
-	"three_quarter": {"yaw_deg": 35.0, "pitch_deg": 28.0},
-	"low_angle": {"yaw_deg": 25.0, "pitch_deg": -6.0},
+	"three_quarter": {"yaw_deg": 145.0, "pitch_deg": 28.0},
+	"low_angle": {"yaw_deg": 155.0, "pitch_deg": -6.0},
 }
 
 const VALID_VIEW_SOURCES: PackedStringArray = ["main", "detached_3d", "detached_2d"]
@@ -80,7 +85,7 @@ var _stream_enabled: bool = false
 var _stream_fps: int = DEFAULT_FPS
 var _stream_quality: float = DEFAULT_JPEG_QUALITY
 var _stream_interval_ms: float = 1000.0 / float(DEFAULT_FPS)
-var _next_stream_capture_ms: int = 0
+var _next_stream_capture_ms_f: float = 0.0
 var _last_stream_drawn_frame: int = -1
 var _last_stream_sent_ms: int = 0
 var _last_force_draw_ms: int = 0
@@ -92,7 +97,7 @@ var _agent_rd_generation: int = 0
 var _stream_rd_generation: int = 0
 var _shutting_down: bool = false
 
-var _stream_job: EncodeJob = null
+var _stream_jobs: Array[EncodeJob] = []
 var _agent_jobs: Array[EncodeJob] = []
 var _pending_captures: Array[Dictionary] = []
 
@@ -179,7 +184,7 @@ func set_stream_enabled(
 
 	if not enabled or is_headless():
 		_stream_enabled = false
-		_next_stream_capture_ms = 0
+		_next_stream_capture_ms_f = 0.0
 		_fps_actual = 0.0
 		_last_stream_sent_ms = 0
 		_disarm_stream_viewport()
@@ -188,7 +193,7 @@ func set_stream_enabled(
 		return
 
 	_stream_enabled = true
-	_next_stream_capture_ms = 0
+	_next_stream_capture_ms_f = 0.0
 	_last_stream_drawn_frame = -1
 
 
@@ -210,7 +215,7 @@ func set_agent_view_config(partial: Dictionary) -> Dictionary:
 		_stream_config_generation += 1
 		_disarm_stream_viewport()
 		_last_stream_drawn_frame = -1
-		_next_stream_capture_ms = 0
+		_next_stream_capture_ms_f = 0.0
 		if next_source == "detached_3d":
 			if should_reset_3d:
 				_capture_main_camera_inheritance()
@@ -257,7 +262,7 @@ func set_peek_config(partial: Dictionary) -> Dictionary:
 	_stream_config_generation += 1
 	_disarm_stream_viewport()
 	_last_stream_drawn_frame = -1
-	_next_stream_capture_ms = 0
+	_next_stream_capture_ms_f = 0.0
 
 	if _agent_render_entry.is_empty():
 		if next_source == "detached_3d":
@@ -283,7 +288,7 @@ func clear_peek() -> Dictionary:
 	_stream_config_generation += 1
 	_disarm_stream_viewport()
 	_last_stream_drawn_frame = -1
-	_next_stream_capture_ms = 0
+	_next_stream_capture_ms_f = 0.0
 
 	var target_source: String = str(_agent_view_config.get("view_source", "main"))
 	if _agent_render_entry.is_empty():
@@ -311,7 +316,7 @@ func on_client_disconnected() -> void:
 	_stream_config_generation += 1
 	_stream_enabled = false
 	_peek_active = false
-	_next_stream_capture_ms = 0
+	_next_stream_capture_ms_f = 0.0
 	_fps_actual = 0.0
 	_last_stream_sent_ms = 0
 	_last_stream_drawn_frame = -1
@@ -388,7 +393,7 @@ func capture_agent_frame(
 
 func poll() -> void:
 	var now_ms: int = Time.get_ticks_msec()
-	_poll_stream_job(now_ms)
+	_poll_stream_jobs(now_ms)
 	_poll_agent_jobs()
 
 	if is_headless():
@@ -408,7 +413,7 @@ func shutdown() -> void:
 	_stream_config_generation += 1
 	_stream_enabled = false
 	_peek_active = false
-	_next_stream_capture_ms = 0
+	_next_stream_capture_ms_f = 0.0
 	_fps_actual = 0.0
 	_last_stream_sent_ms = 0
 	_pending_captures.clear()
@@ -420,10 +425,10 @@ func shutdown() -> void:
 	_stream_rd_source = ""
 	_disarm_stream_viewport()
 
-	if _stream_job != null:
-		if _stream_job.task_id >= 0:
-			WorkerThreadPool.wait_for_task_completion(_stream_job.task_id)
-		_stream_job = null
+	for s_job: EncodeJob in _stream_jobs:
+		if s_job.task_id >= 0:
+			WorkerThreadPool.wait_for_task_completion(s_job.task_id)
+	_stream_jobs.clear()
 
 	for job: EncodeJob in _agent_jobs:
 		if job.task_id >= 0:
@@ -499,47 +504,46 @@ static func _encode_job_worker(job: EncodeJob) -> void:
 	job.image = null
 
 
-func _poll_stream_job(now_ms: int) -> void:
-	if _stream_job == null:
-		return
-	if _stream_job.task_id >= 0 and not WorkerThreadPool.is_task_completed(_stream_job.task_id):
-		return
+func _poll_stream_jobs(now_ms: int) -> void:
+	while not _stream_jobs.is_empty():
+		var job: EncodeJob = _stream_jobs[0]
+		if job.task_id >= 0 and not WorkerThreadPool.is_task_completed(job.task_id):
+			return
 
-	var job: EncodeJob = _stream_job
-	_stream_job = null
-	if job.task_id >= 0:
-		WorkerThreadPool.wait_for_task_completion(job.task_id)
+		_stream_jobs.remove_at(0)
+		if job.task_id >= 0:
+			WorkerThreadPool.wait_for_task_completion(job.task_id)
 
-	if not _stream_enabled or job.error_code != OK or job.result_buffer.is_empty():
-		return
-	if job.config_generation != _stream_config_generation:
-		return
-	if _ws_server == null or not _ws_server.can_send_frame():
-		return
+		if not _stream_enabled or job.error_code != OK or job.result_buffer.is_empty():
+			continue
+		if job.config_generation != _stream_config_generation:
+			continue
+		if _ws_server == null or not _ws_server.can_send_frame():
+			continue
 
-	if _last_stream_sent_ms > 0 and now_ms > _last_stream_sent_ms:
-		var delta_ms: float = float(now_ms - _last_stream_sent_ms)
-		var instant_fps: float = 1000.0 / delta_ms
-		if _fps_actual <= 0.0:
-			_fps_actual = instant_fps
-		else:
-			_fps_actual = lerpf(_fps_actual, instant_fps, 0.25)
-	_last_stream_sent_ms = now_ms
+		if _last_stream_sent_ms > 0 and now_ms > _last_stream_sent_ms:
+			var delta_ms: float = float(now_ms - _last_stream_sent_ms)
+			var instant_fps: float = 1000.0 / delta_ms
+			if _fps_actual <= 0.0:
+				_fps_actual = instant_fps
+			else:
+				_fps_actual = lerpf(_fps_actual, instant_fps, 0.25)
+		_last_stream_sent_ms = now_ms
 
-	job.meta["width"] = job.width
-	job.meta["height"] = job.height
-	job.meta["fps_actual"] = snappedf(_fps_actual, 0.1)
+		job.meta["width"] = job.width
+		job.meta["height"] = job.height
+		job.meta["fps_actual"] = snappedf(_fps_actual, 0.1)
 
-	var packet: PackedByteArray = build_gav1_packet(
-		job.frame_id,
-		job.timestamp_ms,
-		job.physics_tick,
-		job.width,
-		job.height,
-		job.meta,
-		job.result_buffer
-	)
-	_ws_server.send_gav1_packet(packet)
+		var packet: PackedByteArray = build_gav1_packet(
+			job.frame_id,
+			job.timestamp_ms,
+			job.physics_tick,
+			job.width,
+			job.height,
+			job.meta,
+			job.result_buffer
+		)
+		_ws_server.send_gav1_packet(packet)
 
 
 func _poll_agent_jobs() -> void:
@@ -745,11 +749,30 @@ func _poll_stream_rd_timeout(now_ms: int) -> void:
 		_disarm_stream_viewport()
 
 
+func _is_stream_cadence_due(now_ms: int) -> bool:
+	if _stream_fps >= MAX_FPS:
+		return true
+	if _next_stream_capture_ms_f <= 0.0:
+		return true
+	return (float(now_ms) + TIMER_PHASE_TOLERANCE_MS) >= _next_stream_capture_ms_f
+
+
+func _advance_stream_cadence(now_ms: int) -> void:
+	if _stream_fps >= MAX_FPS:
+		_next_stream_capture_ms_f = 0.0
+		return
+	var now_f: float = float(now_ms)
+	if _next_stream_capture_ms_f <= 0.0 or (now_f - _next_stream_capture_ms_f) > _stream_interval_ms:
+		_next_stream_capture_ms_f = now_f + _stream_interval_ms
+	else:
+		_next_stream_capture_ms_f += _stream_interval_ms
+
+
 func _poll_stream_trigger(now_ms: int) -> void:
 	_poll_stream_rd_timeout(now_ms)
 	if not _stream_enabled:
 		return
-	if _stream_job != null or _stream_rd_in_flight:
+	if _stream_jobs.size() >= MAX_STREAM_ENCODE_JOBS or _stream_rd_in_flight:
 		return
 	if _ws_server == null or not _ws_server.can_send_frame():
 		return
@@ -760,7 +783,7 @@ func _poll_stream_trigger(now_ms: int) -> void:
 	if source == "main":
 		if _agent_render_entry.is_empty():
 			_set_all_subviewports_disabled()
-		if _next_stream_capture_ms > 0 and now_ms < _next_stream_capture_ms:
+		if not _is_stream_cadence_due(now_ms):
 			return
 		var drawn_frames: int = Engine.get_frames_drawn()
 		if drawn_frames < MIN_WARMUP_FRAMES:
@@ -771,12 +794,26 @@ func _poll_stream_trigger(now_ms: int) -> void:
 		var root_vp: Viewport = _get_root_viewport()
 		if root_vp == null:
 			return
+		var pose: Dictionary = _read_camera_pose_for_config(cfg)
+		if _try_start_rd_async_readback(
+			root_vp,
+			Vector2i.ZERO,
+			false,
+			{},
+			"main",
+			cfg.duplicate(true),
+			pose,
+			_stream_config_generation,
+			Vector2i.ZERO
+		):
+			_last_stream_drawn_frame = drawn_frames
+			_advance_stream_cadence(now_ms)
+			return
 		var img: Image = _read_viewport_image(root_vp)
 		if img == null or img.is_empty():
 			return
 
-		var target_size: Vector2i = _parse_config_target_size(cfg)
-		var pose: Dictionary = _read_camera_pose_for_config(cfg)
+		var target_size: Vector2i = _resolve_main_stream_target_size(cfg, img.get_width(), img.get_height())
 		_submit_stream_encode_job(img, cfg, pose, target_size, _stream_config_generation, now_ms, drawn_frames)
 		return
 
@@ -785,8 +822,6 @@ func _poll_stream_trigger(now_ms: int) -> void:
 		return
 
 	if not _stream_vp_armed or _stream_vp_source != source or _stream_vp_generation != _stream_config_generation:
-		if _next_stream_capture_ms > 0 and now_ms < _next_stream_capture_ms:
-			return
 		_arm_stream_viewport(cfg, source, now_ms)
 		return
 
@@ -795,6 +830,12 @@ func _poll_stream_trigger(now_ms: int) -> void:
 		_disarm_stream_viewport()
 		return
 
+	# Keep detached camera pose synced to moving targets while continuous UPDATE_ALWAYS is active.
+	if source == "detached_3d":
+		_apply_camera_3d_config(cfg, false)
+	else:
+		_apply_camera_2d_config(cfg)
+
 	var current_drawn: int = Engine.get_frames_drawn()
 	var minimized: bool = _is_window_minimized()
 	var ready_to_read: bool = current_drawn >= _stream_vp_wait_frame or (
@@ -802,8 +843,26 @@ func _poll_stream_trigger(now_ms: int) -> void:
 	)
 	if not ready_to_read:
 		return
+	if not _is_stream_cadence_due(now_ms):
+		return
+	if current_drawn == _last_stream_drawn_frame and not minimized:
+		return
 
-	if _try_start_rd_async_readback(vp, _stream_vp_size, false, {}):
+	var live_pose: Dictionary = _read_camera_pose_for_config(cfg)
+	var live_cfg: Dictionary = cfg.duplicate(true)
+	if _try_start_rd_async_readback(
+		vp,
+		_stream_vp_size,
+		false,
+		{},
+		source,
+		live_cfg,
+		live_pose,
+		_stream_vp_generation,
+		_stream_vp_size
+	):
+		_last_stream_drawn_frame = current_drawn
+		_advance_stream_cadence(now_ms)
 		return
 
 	var vp_img: Image = _read_viewport_image(vp)
@@ -812,12 +871,7 @@ func _poll_stream_trigger(now_ms: int) -> void:
 	if vp_img.get_width() != _stream_vp_size.x or vp_img.get_height() != _stream_vp_size.y:
 		return
 
-	var armed_cfg: Dictionary = _stream_vp_config
-	var armed_pose: Dictionary = _stream_vp_pose
-	var armed_gen: int = _stream_vp_generation
-	var armed_size: Vector2i = _stream_vp_size
-	_stream_vp_armed = false
-	_submit_stream_encode_job(vp_img, armed_cfg, armed_pose, armed_size, armed_gen, now_ms, current_drawn)
+	_submit_stream_encode_job(vp_img, live_cfg, live_pose, _stream_vp_size, _stream_vp_generation, now_ms, current_drawn)
 
 
 func _arm_stream_viewport(cfg: Dictionary, source: String, now_ms: int) -> void:
@@ -847,7 +901,8 @@ func _arm_stream_viewport(cfg: Dictionary, source: String, now_ms: int) -> void:
 	else:
 		_apply_camera_2d_config(cfg)
 
-	vp.render_target_update_mode = SubViewport.UPDATE_ONCE
+	# Keep SubViewport continuously updating while live stream is active so frames have zero arming stall.
+	vp.render_target_update_mode = SubViewport.UPDATE_ALWAYS
 	var warmup: int = 2 if (created or size_changed) else 1
 	_stream_vp_armed = true
 	_stream_vp_source = source
@@ -891,9 +946,9 @@ func _submit_stream_encode_job(
 	)
 	if job == null:
 		return
-	_stream_job = job
+	_stream_jobs.append(job)
 	_last_stream_drawn_frame = drawn_frames
-	_next_stream_capture_ms = now_ms + int(round(_stream_interval_ms))
+	_advance_stream_cadence(now_ms)
 
 
 func _finish_agent_capture_with_image(entry: Dictionary, img: Image) -> void:
@@ -966,10 +1021,15 @@ func _create_encode_job(
 
 
 func _try_start_rd_async_readback(
-	vp: SubViewport,
+	vp: Viewport,
 	expected_size: Vector2i,
 	is_agent: bool,
-	agent_entry: Dictionary
+	agent_entry: Dictionary,
+	stream_source: String = "",
+	stream_cfg: Dictionary = {},
+	stream_pose: Dictionary = {},
+	stream_gen: int = -1,
+	stream_target_size: Vector2i = Vector2i.ZERO
 ) -> bool:
 	var rd: RenderingDevice = RenderingServer.get_rendering_device()
 	if rd == null:
@@ -1029,11 +1089,17 @@ func _try_start_rd_async_readback(
 	var req_stream_gen: int = _stream_rd_generation
 	_stream_rd_in_flight = true
 	_stream_rd_started_ms = Time.get_ticks_msec()
-	_stream_rd_source = _stream_vp_source
-	var armed_cfg: Dictionary = _stream_vp_config
-	var armed_pose: Dictionary = _stream_vp_pose
-	var armed_gen: int = _stream_vp_generation
-	var armed_size: Vector2i = _stream_vp_size
+	var effective_source: String = stream_source if not stream_source.is_empty() else _stream_vp_source
+	_stream_rd_source = effective_source
+	var armed_cfg: Dictionary = stream_cfg if not stream_cfg.is_empty() else _stream_vp_config
+	var armed_pose: Dictionary = stream_pose if not stream_pose.is_empty() else _stream_vp_pose
+	var armed_gen: int = stream_gen if stream_gen >= 0 else _stream_vp_generation
+	var armed_size: Vector2i = stream_target_size
+	if armed_size == Vector2i.ZERO:
+		if effective_source == "main":
+			armed_size = _resolve_main_stream_target_size(armed_cfg, width, height)
+		else:
+			armed_size = _stream_vp_size
 	var err_s: Error = rd.texture_get_data_async(
 		rd_tex,
 		0,
@@ -1043,7 +1109,6 @@ func _try_start_rd_async_readback(
 			_stream_rd_in_flight = false
 			_stream_rd_started_ms = 0
 			_stream_rd_source = ""
-			_stream_vp_armed = false
 			if not _stream_enabled or armed_gen != _stream_config_generation:
 				return
 			if raw_data.size() != expected_bytes:
@@ -1051,15 +1116,18 @@ func _try_start_rd_async_readback(
 			var img_s: Image = Image.create_from_data(width, height, false, img_fmt, raw_data)
 			if img_s == null or img_s.is_empty():
 				return
-			_submit_stream_encode_job(
+			var job_s: EncodeJob = _create_encode_job(
 				img_s,
+				_stream_quality,
+				armed_size.x,
+				armed_size.y,
 				armed_cfg,
 				armed_pose,
-				armed_size,
 				armed_gen,
-				Time.get_ticks_msec(),
-				Engine.get_frames_drawn()
+				Callable()
 			)
+			if job_s != null:
+				_stream_jobs.append(job_s)
 	)
 	if err_s != OK:
 		_stream_rd_in_flight = false
@@ -1570,7 +1638,7 @@ static func _make_default_config() -> Dictionary:
 		"position": null,
 		"rotation_deg": null,
 		"look_at": null,
-		"yaw_deg": 0.0,
+		"yaw_deg": 180.0,
 		"pitch_deg": 10.0,
 		"distance": 6.0,
 		"offset": [0.0, 0.0, 0.0],
@@ -1775,6 +1843,18 @@ static func _resolve_detached_size(cfg: Dictionary) -> Vector2i:
 	if parsed != Vector2i.ZERO:
 		return parsed
 	return Vector2i(DEFAULT_DETACHED_WIDTH, DEFAULT_DETACHED_HEIGHT)
+
+
+static func _resolve_main_stream_target_size(cfg: Dictionary, src_w: int, src_h: int) -> Vector2i:
+	var explicit: Vector2i = _parse_config_target_size(cfg)
+	if explicit != Vector2i.ZERO:
+		return explicit
+	var max_w: int = int(ProjectSettings.get_setting("godot_livemcp/capture/stream_max_width", DEFAULT_STREAM_MAX_WIDTH))
+	if max_w <= 0 or src_w <= max_w or src_w <= 0 or src_h <= 0:
+		return Vector2i.ZERO
+	var clamped_w: int = clampi(max_w, MIN_CAPTURE_DIM, MAX_CAPTURE_DIM)
+	var scaled_h: int = clampi(int(round(float(src_h) * float(clamped_w) / float(src_w))), MIN_CAPTURE_DIM, MAX_CAPTURE_DIM)
+	return Vector2i(clamped_w, scaled_h)
 
 
 static func _is_number(value: Variant) -> bool:
