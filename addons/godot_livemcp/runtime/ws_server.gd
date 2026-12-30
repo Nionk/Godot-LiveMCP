@@ -143,8 +143,8 @@ func poll() -> void:
 	var now_ms: int = Time.get_ticks_msec()
 	_accept_new_connections(now_ms)
 	_poll_closing_peers(now_ms)
-	_poll_pending_peers(now_ms)
 	_poll_active_peer()
+	_poll_pending_peers(now_ms)
 
 
 func _accept_new_connections(now_ms: int) -> void:
@@ -285,6 +285,11 @@ func _handle_pending_auth_packet(peer: WebSocketPeer, now_ms: int) -> bool:
 		_active_client_name = ""
 		_active_viewer_url = null
 		_close_and_track(old_peer, WS_CLOSE_REPLACED, "Session taken over", now_ms)
+		client_disconnected.emit()
+	elif _active_peer != null:
+		_active_peer = null
+		_active_client_name = ""
+		_active_viewer_url = null
 		client_disconnected.emit()
 
 	var client_name_val: Variant = params.get("client_name", "unknown")

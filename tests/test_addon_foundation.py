@@ -461,6 +461,109 @@ async def test_ws_session_busy_and_force_takeover(
         _stop_process(proc, godot_pid=godot_pid)
 
 
+async def test_ws_rapid_disconnect_and_reconnect_without_force_takeover(
+    godot_bin: Path,
+    repo_root: Path,
+    tmp_path: Path,
+) -> None:
+    env, sessions_dir = _isolated_sessions_env(tmp_path, {"GODOT_LIVEMCP_PORT": "0"})
+    proc, _out_path, _err_path = _spawn_godot_headless(godot_bin, repo_root, env, tmp_path / "logs")
+    godot_pid: int | None = None
+    try:
+        manifest_path, data = _wait_for_manifest(sessions_dir, timeout=15.0)
+        godot_pid = data["pid"]
+        url = f"ws://127.0.0.1:{data['port']}"
+        token = data["token"]
+
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+            # Pre-open pending socket ws_next before closing ws1 so disconnect and auth arrive together.
+            ws1 = await session.ws_connect(url)
+            await ws1.send_json(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "auth",
+                    "params": {
+                        "token": token,
+                        "client_name": "rapid-client-0",
+                        "protocol_version": 1,
+                    },
+                }
+            )
+            r1 = await asyncio.wait_for(ws1.receive_json(), timeout=3.0)
+            assert r1["result"]["authenticated"] is True
+            _wait_for_manifest_status(
+                manifest_path,
+                "connected",
+                expected_client_name="rapid-client-0",
+                timeout=3.0,
+            )
+
+            ws_next = await session.ws_connect(url)
+            await ws1.close()
+            await ws_next.send_json(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "auth",
+                    "params": {
+                        "token": token,
+                        "client_name": "rapid-client-1",
+                        "protocol_version": 1,
+                    },
+                }
+            )
+            r_next = await asyncio.wait_for(ws_next.receive_json(), timeout=3.0)
+            assert "result" in r_next and r_next["result"]["authenticated"] is True, (
+                f"Unexpected reply on rapid reconnect: {r_next!r}"
+            )
+            updated = _wait_for_manifest_status(
+                manifest_path,
+                "connected",
+                expected_client_name="rapid-client-1",
+                timeout=3.0,
+            )
+            assert updated["connected_client_name"] == "rapid-client-1"
+
+            # Repeat immediate close + fresh reconnect without force_takeover.
+            prev_ws = ws_next
+            for idx in range(2, 6):
+                client_name = f"rapid-client-{idx}"
+                await prev_ws.close()
+                new_ws = await session.ws_connect(url)
+                await new_ws.send_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": idx + 1,
+                        "method": "auth",
+                        "params": {
+                            "token": token,
+                            "client_name": client_name,
+                            "protocol_version": 1,
+                        },
+                    }
+                )
+                reply = await asyncio.wait_for(new_ws.receive_json(), timeout=3.0)
+                assert "result" in reply and reply["result"]["authenticated"] is True, (
+                    f"Iteration {idx} got spurious error instead of auth: {reply!r}"
+                )
+                prev_ws = new_ws
+
+            final_manifest = _wait_for_manifest_status(
+                manifest_path,
+                "connected",
+                expected_client_name="rapid-client-5",
+                timeout=3.0,
+            )
+            assert final_manifest["connected_client_name"] == "rapid-client-5"
+            await prev_ws.send_json({"jsonrpc": "2.0", "id": 99, "method": "ping"})
+            ping_reply = await asyncio.wait_for(prev_ws.receive_json(), timeout=3.0)
+            assert ping_reply["result"]["pong"] is True
+            await prev_ws.close()
+    finally:
+        _stop_process(proc, godot_pid=godot_pid)
+
+
 def test_ws_port_fallback_when_busy(
     godot_bin: Path,
     repo_root: Path,
