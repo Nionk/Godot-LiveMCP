@@ -1555,13 +1555,14 @@
       }
     } else if (method === "event.session_info") {
       state.godotConnected = Boolean(p.connected);
+      state.peekActive = false;
+      state.pendingPeekRollback = null;
       if (!state.godotConnected) {
         state.headless = false;
         state.windowMinimized = false;
         state.sessionName = "";
         state.rendererName = "";
         state.godotVersion = "";
-        state.pendingPeekRollback = null;
       } else {
         if (typeof p.headless === "boolean") {
           state.headless = p.headless;
@@ -1576,6 +1577,10 @@
           state.godotVersion = p.godot_version;
         }
       }
+      if ((p.connected === false || state.headless === true) && els.canvas) {
+        els.canvas.dataset.hasFrame = "false";
+      }
+      updateViewControlsUi();
       updateStatusUi();
     } else if (method === "event.activity") {
       state.activityEntries.push(p);

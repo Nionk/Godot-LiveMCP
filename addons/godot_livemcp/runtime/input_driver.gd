@@ -784,6 +784,7 @@ func _get_root_viewport() -> Viewport:
 func _compile_sequence_steps(raw_steps: Array) -> Dictionary:
 	var compiled: Array[Dictionary] = []
 	var cursor_ms: float = 0.0
+	var cursor_use_ms: bool = false
 	var tps: float = maxf(1.0, float(Engine.physics_ticks_per_second))
 	var min_end_tick: int = 0
 	var min_end_ms: int = 0
@@ -805,19 +806,47 @@ func _compile_sequence_steps(raw_steps: Array) -> Dictionary:
 				"INVALID_INPUT"
 			)}
 
-		var use_ms: bool = false
+		var use_ms: bool = cursor_use_ms
 		var at_tick: int = 0
 		var at_ms: int = 0
-		if step_dict.has("at_tick") and _is_number(step_dict["at_tick"]):
+		var has_at_tick: bool = step_dict.has("at_tick") and _is_number(step_dict["at_tick"])
+		var has_delay_ms: bool = step_dict.has("delay_ms") and _is_number(step_dict["delay_ms"])
+		if has_at_tick:
 			at_tick = maxi(0, int(step_dict["at_tick"]))
 			cursor_ms = float(at_tick) * (1000.0 / tps)
+			cursor_use_ms = false
+			use_ms = false
 			at_ms = int(round(cursor_ms))
-		elif step_dict.has("delay_ms") and _is_number(step_dict["delay_ms"]):
+		elif has_delay_ms:
 			var delay_val: float = maxf(0.0, float(step_dict["delay_ms"]))
 			cursor_ms += delay_val
+			cursor_use_ms = true
 			use_ms = true
 			at_ms = int(round(cursor_ms))
 			at_tick = int(round(cursor_ms * tps / 1000.0))
+		elif step_type == "wait":
+			var has_wait_ticks: bool = step_dict.has("duration_ticks") and _is_number(step_dict["duration_ticks"])
+			var has_wait_ms: bool = step_dict.has("duration_ms") and _is_number(step_dict["duration_ms"])
+			if has_wait_ticks:
+				var wait_ticks: int = maxi(0, int(step_dict["duration_ticks"]))
+				cursor_ms += float(wait_ticks) * (1000.0 / tps)
+				cursor_use_ms = false
+				use_ms = false
+				at_ms = int(round(cursor_ms))
+				at_tick = int(round(cursor_ms * tps / 1000.0))
+			elif has_wait_ms:
+				var wait_ms: float = maxf(0.0, float(step_dict["duration_ms"]))
+				cursor_ms += wait_ms
+				cursor_use_ms = true
+				use_ms = true
+				at_ms = int(round(cursor_ms))
+				at_tick = int(round(cursor_ms * tps / 1000.0))
+			else:
+				return {"ok": false, "error": _make_error(
+					ERR_INVALID_INPUT,
+					"INVALID_INPUT: Step %d ('wait') requires 'at_tick', 'delay_ms', 'duration_ticks', or 'duration_ms'" % i,
+					"INVALID_INPUT"
+				)}
 		else:
 			at_ms = int(round(cursor_ms))
 			at_tick = int(round(cursor_ms * tps / 1000.0))
@@ -977,7 +1006,9 @@ func _prepare_input_spec(params: Dictionary) -> Dictionary:
 				"INVALID_INPUT: Unsupported mouse button '%s'" % str(params.get("button", "")),
 				"INVALID_INPUT"
 			)}
-		var raw_to: Variant = params.get("to", params.get("position", null))
+		var raw_to: Variant = params.get("to", null)
+		if raw_to == null:
+			raw_to = params.get("position", null)
 		var has_to: bool = _is_vec2_array(raw_to)
 		var has_delta: bool = _is_vec2_array(params.get("delta", null))
 		if not has_to and not has_delta:

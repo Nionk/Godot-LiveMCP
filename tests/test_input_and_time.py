@@ -1071,3 +1071,83 @@ def test_time_controller_busy_and_cancel_during_capture_after(
     assert "TIME_CONTROLLER_HARNESS_OK" in proc.stdout, f"Missing OK marker:\n{combined}"
     assert "FAIL:" not in combined, f"Harness assertion failed:\n{combined}"
 
+
+async def test_sequence_wait_duration_ticks_ms_and_mouse_drag_null_to(
+    godot_bin: Path,
+    repo_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _isolate_sessions_dir(monkeypatch, tmp_path)
+    manager = GodotSessionManager(ServerConfig(), FrameRingBuffer())
+    managed_pid: int | None = None
+    try:
+        await manager.launch(
+            project_path=str(repo_root),
+            scene="res://demo/main_3d.tscn",
+            godot_path=str(godot_bin),
+            headless=True,
+        )
+        managed_pid = manager.managed_pid
+
+        # 1. Bare wait without timing fields must be rejected.
+        with pytest.raises(GodotRpcError) as exc_wait:
+            await manager.rpc("input.run_sequence", {"steps": [{"type": "wait"}]}, timeout=5.0)
+        assert "wait" in str(exc_wait.value).lower()
+
+        # 2. wait with duration_ticks advances the next step by >= 12 physics ticks.
+        res_ticks = await manager.rpc(
+            "input.run_sequence",
+            {
+                "steps": [
+                    {"type": "action", "action": "move_forward", "mode": "press"},
+                    {"type": "wait", "duration_ticks": 12},
+                    {"type": "action", "action": "move_forward", "mode": "release"},
+                ]
+            },
+            timeout=10.0,
+        )
+        assert res_ticks["ok"] is True
+        tl_ticks = res_ticks["timeline"]
+        assert len(tl_ticks) == 3
+        tick_delta = int(tl_ticks[2]["physics_tick"]) - int(tl_ticks[0]["physics_tick"])
+        assert tick_delta >= 12, f"Expected >= 12 ticks elapsed after wait, got {tick_delta}: {tl_ticks}"
+
+        # 3. wait with duration_ms advances the next step by >= 150 ms.
+        res_ms = await manager.rpc(
+            "input.run_sequence",
+            {
+                "steps": [
+                    {"type": "action", "action": "move_left", "mode": "press"},
+                    {"type": "wait", "duration_ms": 150},
+                    {"type": "action", "action": "move_left", "mode": "release"},
+                ]
+            },
+            timeout=10.0,
+        )
+        assert res_ms["ok"] is True
+        tl_ms = res_ms["timeline"]
+        assert len(tl_ms) == 3
+        ms_delta = int(tl_ms[2]["elapsed_ms"]) - int(tl_ms[0]["elapsed_ms"])
+        assert ms_delta >= 150, f"Expected >= 150ms elapsed after wait, got {ms_delta}: {tl_ms}"
+
+        # 4. mouse_drag with explicit "to": null falls back to "position".
+        drag_res = await manager.rpc(
+            "input.send",
+            {
+                "kind": "mouse_drag",
+                "from": [10.0, 10.0],
+                "to": None,
+                "position": [120.0, 80.0],
+                "duration_ticks": 3,
+                "wait": True,
+            },
+            timeout=10.0,
+        )
+        assert drag_res["ok"] is True
+        assert drag_res["completed"] is True
+        assert drag_res["active_actions"] == []
+    finally:
+        await manager.stop()
+        assert _wait_for_pid_exit(managed_pid, timeout=5.0)
+

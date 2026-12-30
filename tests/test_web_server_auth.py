@@ -187,6 +187,28 @@ async def test_ws_and_api_reject_missing_or_wrong_token_and_bad_origin() -> None
             async with client.get(f"{base}/../pyproject.toml") as resp:
                 assert resp.status in (403, 404)
 
+            # Null byte path must return 400/403 (never 500).
+            async with client.get(f"{base}/%00") as resp:
+                assert resp.status in (400, 403, 404)
+
+            # /api/clip must reject bool and non-finite numeric parameters with 400 (never 500).
+            for raw_body in (
+                '{"fps": true}',
+                '{"seconds": true}',
+                '{"fps": Infinity}',
+                '{"seconds": NaN}',
+                '{"fps": "Infinity"}',
+            ):
+                async with client.post(
+                    f"{base}/api/clip",
+                    headers={
+                        "Authorization": f"Bearer {token}",
+                        "Content-Type": "application/json",
+                    },
+                    data=raw_body,
+                ) as resp:
+                    assert resp.status == 400, f"Expected 400 for {raw_body}, got {resp.status}"
+
             async with client.get(f"{base}/") as resp:
                 assert resp.status == 200
                 text = await resp.text()

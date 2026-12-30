@@ -6,6 +6,7 @@ import binascii
 import hmac
 import json
 import logging
+import math
 import mimetypes
 import os
 import shutil
@@ -105,7 +106,6 @@ class ViewerWebServer:
         self._mjpg_clients: set[asyncio.Queue[bytes | None]] = set()
         self._stream_active_requested = False
         self._bg_tasks: set[asyncio.Task[Any]] = set()
-        self._latest_raw_frame: bytes | None = None
         self._stopping = False
         self._peek_lock = asyncio.Lock()
         self._pause_lock = asyncio.Lock()
@@ -285,7 +285,6 @@ class ViewerWebServer:
         self._enqueue_event({"method": "event.telemetry", "params": self._latest_telemetry})
 
     def broadcast_frame(self, frame_bytes: bytes) -> None:
-        self._latest_raw_frame = frame_bytes
         for ws, client in list(self._ws_clients.items()):
             if client.closed or ws.closed:
                 client.close_queue()
@@ -335,6 +334,16 @@ class ViewerWebServer:
                 self._log_history.append(dict(params))
             elif method == "event.telemetry" and isinstance(params, dict):
                 self._latest_telemetry = dict(params)
+            elif method == "event.session_info":
+                if self._pause_gate.peek_active:
+                    self._pause_gate.set_peek(False)
+                    reset_peek_event = {
+                        "method": "event.viewer_status",
+                        "params": {
+                            "paused": self._pause_gate.paused,
+                            "peek_active": self._pause_gate.peek_active,
+                        },
+                    }
             elif method == "event.connection_status":
                 status = params.get("status") if isinstance(params, dict) else None
                 if status in ("disconnected", "reconnecting", "connected") and self._pause_gate.peek_active:
@@ -487,12 +496,15 @@ class ViewerWebServer:
         if not raw_rel or raw_rel.startswith("/"):
             return web.json_response({"error": "Not found"}, status=404)
 
-        viewer_root = _VIEWER_DIR.resolve()
-        candidate = (viewer_root / raw_rel).resolve()
-        if not candidate.is_relative_to(viewer_root):
-            return web.json_response({"error": "Forbidden"}, status=403)
-        if not candidate.is_file():
-            return web.json_response({"error": "Not found"}, status=404)
+        try:
+            viewer_root = _VIEWER_DIR.resolve()
+            candidate = (viewer_root / raw_rel).resolve()
+            if not candidate.is_relative_to(viewer_root):
+                return web.json_response({"error": "Forbidden"}, status=403)
+            if not candidate.is_file():
+                return web.json_response({"error": "Not found"}, status=404)
+        except ValueError:
+            return web.json_response({"error": "Invalid asset path"}, status=400)
 
         content_type, _ = mimetypes.guess_type(str(candidate))
         if candidate.suffix.lower() == ".js":
@@ -944,16 +956,20 @@ class ViewerWebServer:
                 status=400,
             )
 
+        raw_fps = body.get("fps", self._config.clip_fps)
+        raw_seconds = body.get("seconds", min(3.0, float(self._config.clip_max_seconds)))
+        if isinstance(raw_fps, bool) or isinstance(raw_seconds, bool):
+            return web.json_response({"error": "Invalid fps or seconds parameter"}, status=400)
         try:
-            fps = max(1, min(30, int(body.get("fps", self._config.clip_fps))))
-            seconds = max(
-                0.1,
-                min(
-                    float(self._config.clip_max_seconds),
-                    float(body.get("seconds", min(3.0, float(self._config.clip_max_seconds)))),
-                ),
-            )
-        except (TypeError, ValueError):
+            fps_val = float(raw_fps)
+            if isinstance(raw_fps, str):
+                int(raw_fps)
+            seconds_val = float(raw_seconds)
+            if not math.isfinite(fps_val) or not math.isfinite(seconds_val):
+                raise ValueError("Non-finite parameter")
+            fps = max(1, min(30, int(fps_val)))
+            seconds = max(0.1, min(float(self._config.clip_max_seconds), seconds_val))
+        except (TypeError, ValueError, OverflowError):
             return web.json_response({"error": "Invalid fps or seconds parameter"}, status=400)
 
         use_recording = bool(body.get("use_recording", False))

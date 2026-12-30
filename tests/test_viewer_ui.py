@@ -1107,3 +1107,77 @@ async def test_viewer_mobile_listbox_unclipped_headless_reset_and_peek_error_rol
     finally:
         await web_server.stop()
 
+
+async def test_viewer_session_info_clears_peek_and_stale_canvas_frame() -> None:
+    config = ServerConfig(viewer_port=0)
+    frame_buffer = FrameRingBuffer()
+    pause_gate = PauseGate()
+    session = _StubSessionManager()
+    session._session_info["headless"] = False
+    web_server = ViewerWebServer(config, session, frame_buffer, pause_gate)  # type: ignore[arg-type]
+
+    await web_server.start()
+    try:
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(channel="chrome", headless=True)
+            page = await browser.new_page(viewport={"width": 1280, "height": 800})
+            try:
+                await page.goto(web_server.viewer_url, wait_until="networkidle")
+                web_server.broadcast_frame(encode_gav1(_make_synthetic_frame(1)))
+                await page.wait_for_function(
+                    "() => document.querySelector('#viewport-canvas').dataset.hasFrame === 'true'",
+                    timeout=5_000,
+                )
+                await page.locator('[data-view-source="detached_3d"]').click()
+                await page.locator("#btn-return-agent").wait_for(state="visible", timeout=5_000)
+                assert pause_gate.peek_active is True
+
+                # Transition windowed -> headless via event.session_info clears peek and stale canvas flag.
+                web_server.broadcast_event(
+                    {
+                        "method": "event.session_info",
+                        "params": {
+                            "connected": True,
+                            "headless": True,
+                            "project_name": "Headless Demo",
+                            "renderer": "headless",
+                            "godot_version": "4.7.2.stable",
+                        },
+                    }
+                )
+                await page.wait_for_function(
+                    """() => {
+                        const c = document.querySelector('#viewport-canvas');
+                        const ret = document.querySelector('#btn-return-agent');
+                        const badge = document.querySelector('#status-badge');
+                        return c && c.dataset.hasFrame === 'false' && ret.hidden === true && badge.textContent.includes('HEADLESS');
+                    }""",
+                    timeout=5_000,
+                )
+                assert pause_gate.peek_active is False
+                assert await page.locator("#peek-indicator").is_hidden()
+                assert await page.locator("#stage-empty").is_visible()
+
+                # Switching back to windowed before the next frame must stay on empty state (not stale canvas).
+                web_server.broadcast_event(
+                    {
+                        "method": "event.session_info",
+                        "params": {
+                            "connected": True,
+                            "headless": False,
+                            "project_name": "Windowed Demo",
+                            "renderer": "gl_compatibility",
+                            "godot_version": "4.7.2.stable",
+                        },
+                    }
+                )
+                await page.wait_for_function(
+                    "() => document.querySelector('#stage-heading').textContent.includes('Starting stream')",
+                    timeout=5_000,
+                )
+                assert await page.evaluate("() => document.querySelector('#viewport-canvas').dataset.hasFrame") == "false"
+            finally:
+                await browser.close()
+    finally:
+        await web_server.stop()
+

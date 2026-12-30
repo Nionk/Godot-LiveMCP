@@ -338,17 +338,18 @@ def create_mcp_server(
 
             frame_meta = result.get("meta")
             meta_dict = frame_meta if isinstance(frame_meta, dict) else {}
-            frame_buffer.push(
-                Gav1Frame(
-                    frame_id=int(result.get("frame_id", 0)),
-                    timestamp_ms=int(result.get("timestamp_ms", 0)),
-                    physics_tick=int(result.get("physics_tick", 0)),
-                    width=int(result.get("width", 0)),
-                    height=int(result.get("height", 0)),
-                    meta=meta_dict,
-                    jpeg_bytes=jpeg_bytes,
+            if not pause_gate.peek_active and not override:
+                frame_buffer.push(
+                    Gav1Frame(
+                        frame_id=int(result.get("frame_id", 0)),
+                        timestamp_ms=int(result.get("timestamp_ms", 0)),
+                        physics_tick=int(result.get("physics_tick", 0)),
+                        width=int(result.get("width", 0)),
+                        height=int(result.get("height", 0)),
+                        meta=meta_dict,
+                        jpeg_bytes=jpeg_bytes,
+                    )
                 )
-            )
 
             meta_payload = {k: v for k, v in result.items() if k != "jpeg_base64"}
             meta_payload["viewer_url"] = web_server.viewer_url
@@ -524,17 +525,18 @@ def create_mcp_server(
                     jpeg_bytes = base64.b64decode(jpeg_b64)
                     frame_meta_raw = raw_frame.get("meta")
                     meta_dict = frame_meta_raw if isinstance(frame_meta_raw, dict) else {}
-                    frame_buffer.push(
-                        Gav1Frame(
-                            frame_id=int(raw_frame.get("frame_id", 0)),
-                            timestamp_ms=int(raw_frame.get("timestamp_ms", 0)),
-                            physics_tick=int(raw_frame.get("physics_tick", 0)),
-                            width=int(raw_frame.get("width", 0)),
-                            height=int(raw_frame.get("height", 0)),
-                            meta=meta_dict,
-                            jpeg_bytes=jpeg_bytes,
+                    if not pause_gate.peek_active:
+                        frame_buffer.push(
+                            Gav1Frame(
+                                frame_id=int(raw_frame.get("frame_id", 0)),
+                                timestamp_ms=int(raw_frame.get("timestamp_ms", 0)),
+                                physics_tick=int(raw_frame.get("physics_tick", 0)),
+                                width=int(raw_frame.get("width", 0)),
+                                height=int(raw_frame.get("height", 0)),
+                                meta=meta_dict,
+                                jpeg_bytes=jpeg_bytes,
+                            )
                         )
-                    )
                     frame_meta = {k: v for k, v in raw_frame.items() if k != "jpeg_base64"}
                     payload = {k: v for k, v in result.items() if k != "frame"}
                     payload["frame"] = frame_meta

@@ -19,7 +19,7 @@ from godot_livemcp.frame_buffer import FrameRingBuffer
 from godot_livemcp.godot_client import GodotSessionManager
 from godot_livemcp.mcp_server import create_mcp_server
 from godot_livemcp.pause_gate import PauseGate
-from godot_livemcp.protocol import decode_gav1
+from godot_livemcp.protocol import Gav1Frame, decode_gav1
 from godot_livemcp.web_server import ViewerWebServer
 
 
@@ -630,5 +630,149 @@ async def test_camera_peek_and_return_to_agent_view_are_serialized() -> None:
                     "start:view.clear_peek",
                     "end:view.clear_peek",
                 ]
+    finally:
+        await server.stop()
+
+
+async def test_pause_gate_peek_resets_on_session_info() -> None:
+    session = _RecordingSession()
+    frame_buffer = FrameRingBuffer()
+    pause_gate = PauseGate()
+    server = ViewerWebServer(ServerConfig(viewer_port=0), session, frame_buffer, pause_gate)  # type: ignore[arg-type]
+    await server.start()
+    base = f"http://127.0.0.1:{server.port}"
+    token = server.viewer_token
+    try:
+        async with aiohttp.ClientSession() as client:
+            async with client.ws_connect(
+                f"{base}/ws/viewer?token={token}",
+                headers={"Origin": base},
+            ) as ws:
+                ok_msg = await asyncio.wait_for(ws.receive_json(), timeout=2.0)
+                assert ok_msg["type"] == "auth_ok"
+
+                for payload in (
+                    {"connected": False, "headless": False, "project_name": "", "renderer": "", "godot_version": ""},
+                    {"connected": True, "headless": True, "project_name": "Demo", "renderer": "headless", "godot_version": "4.7.2"},
+                ):
+                    await ws.send_json({"type": "camera_peek", "config": {"preset": "top"}})
+                    peek_ev = await asyncio.wait_for(ws.receive_json(), timeout=2.0)
+                    assert peek_ev["event"]["method"] == "event.viewer_status"
+                    assert peek_ev["event"]["params"]["peek_active"] is True
+                    assert pause_gate.peek_active is True
+
+                    server.broadcast_event({"method": "event.session_info", "params": payload})
+                    info_ev = await asyncio.wait_for(ws.receive_json(), timeout=2.0)
+                    assert info_ev["event"]["method"] == "event.session_info"
+                    status_ev = await asyncio.wait_for(ws.receive_json(), timeout=2.0)
+                    assert status_ev["event"]["method"] == "event.viewer_status"
+                    assert status_ev["event"]["params"]["peek_active"] is False
+                    assert pause_gate.peek_active is False
+    finally:
+        await server.stop()
+
+
+async def test_off_stream_look_and_time_control_do_not_pollute_frame_buffer() -> None:
+    session = _RecordingSession()
+    frame_buffer = FrameRingBuffer()
+    pause_gate = PauseGate()
+    server = ViewerWebServer(ServerConfig(viewer_port=0), session, frame_buffer, pause_gate)  # type: ignore[arg-type]
+    await server.start()
+    try:
+        buf_seed = io.BytesIO()
+        Image.new("RGB", (32, 32), (10, 20, 30)).save(buf_seed, format="JPEG", quality=80)
+        seed_frame = Gav1Frame(
+            frame_id=100,
+            timestamp_ms=1000,
+            physics_tick=10,
+            width=32,
+            height=32,
+            meta={"view_source": "main", "peek_active": True},
+            jpeg_bytes=buf_seed.getvalue(),
+        )
+        frame_buffer.push(seed_frame)
+
+        buf_off = io.BytesIO()
+        Image.new("RGB", (32, 32), (220, 40, 60)).save(buf_off, format="JPEG", quality=80)
+        off_jpeg_b64 = base64.b64encode(buf_off.getvalue()).decode("ascii")
+        mcp = create_mcp_server(session, server, frame_buffer, pause_gate)  # type: ignore[arg-type]
+
+        # 1. godot_look with view_override must NOT overwrite shared frame_buffer (even when peek is False).
+        session.next_result = {
+            "frame_id": 201,
+            "width": 32,
+            "height": 32,
+            "timestamp_ms": 2000,
+            "physics_tick": 20,
+            "meta": {"view_source": "detached_3d", "preset": "top"},
+            "jpeg_base64": off_jpeg_b64,
+        }
+        look_ov_res = await mcp.call_tool(
+            "godot_look",
+            {"view_override": {"view_source": "detached_3d", "preset": "top"}},
+        )
+        look_ov_blocks = look_ov_res.content if hasattr(look_ov_res, "content") else look_ov_res
+        assert len(look_ov_blocks) == 2
+        assert look_ov_blocks[0].type == "image"
+        latest = frame_buffer.latest()
+        assert latest is not None and latest.frame_id == 100
+
+        # 2. godot_look without view_override during human Camera Peek must NOT overwrite frame_buffer.
+        pause_gate.set_peek(True)
+        session.next_result = {
+            "frame_id": 202,
+            "width": 32,
+            "height": 32,
+            "timestamp_ms": 2100,
+            "physics_tick": 21,
+            "meta": {"view_source": "main"},
+            "jpeg_base64": off_jpeg_b64,
+        }
+        look_peek_res = await mcp.call_tool("godot_look", {})
+        look_peek_blocks = look_peek_res.content if hasattr(look_peek_res, "content") else look_peek_res
+        assert len(look_peek_blocks) == 2
+        assert look_peek_blocks[0].type == "image"
+        latest = frame_buffer.latest()
+        assert latest is not None and latest.frame_id == 100
+
+        # 3. godot_time_control capture_after during human Camera Peek must NOT overwrite frame_buffer.
+        session.next_result = {
+            "ok": True,
+            "paused": True,
+            "physics_tick": 25,
+            "frame": {
+                "frame_id": 203,
+                "width": 32,
+                "height": 32,
+                "timestamp_ms": 2500,
+                "physics_tick": 25,
+                "meta": {"view_source": "main"},
+                "jpeg_base64": off_jpeg_b64,
+            },
+        }
+        tc_res = await mcp.call_tool(
+            "godot_time_control",
+            {"command": "step_ticks", "ticks": 4, "capture_after": True},
+        )
+        tc_blocks = tc_res.content if hasattr(tc_res, "content") else tc_res
+        assert len(tc_blocks) == 2
+        assert tc_blocks[0].type == "image"
+        latest = frame_buffer.latest()
+        assert latest is not None and latest.frame_id == 100
+
+        # 4. After peek clears, normal godot_look (no override) updates frame_buffer as before.
+        pause_gate.set_peek(False)
+        session.next_result = {
+            "frame_id": 204,
+            "width": 32,
+            "height": 32,
+            "timestamp_ms": 2600,
+            "physics_tick": 26,
+            "meta": {"view_source": "main"},
+            "jpeg_base64": off_jpeg_b64,
+        }
+        await mcp.call_tool("godot_look", {})
+        latest = frame_buffer.latest()
+        assert latest is not None and latest.frame_id == 204
     finally:
         await server.stop()

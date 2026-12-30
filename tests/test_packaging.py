@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import re
+import shutil
 import subprocess
 import xml.etree.ElementTree as ET
 import zipfile
@@ -200,4 +201,43 @@ def test_validate_addon_zip_accepts_git_archive_parent_dir_and_rejects_strays(
             dst.writestr(info, src.read(info.filename))
     stray_errors = pkg.validate_addon_zip(with_stray_dir)
     assert any("demo/" in err for err in stray_errors), f"Expected stray dir error, got: {stray_errors}"
+
+
+def test_build_addon_zip_under_forbidden_parent_dir_and_rejects_traversal(
+    repo_root: Path, tmp_path: Path
+) -> None:
+    pkg = _load_package_addon_module(repo_root)
+
+    # Repo sitting under a parent directory named .venv or .git must still package all addon files.
+    for parent_name in (".venv", ".git"):
+        fake_repo = tmp_path / parent_name / "project"
+        shutil.copytree(repo_root / "addons" / "godot_livemcp", fake_repo / "addons" / "godot_livemcp")
+        out_zip = tmp_path / f"from_{parent_name.strip('.')}.zip"
+        pkg.build_addon_zip(fake_repo, out_zip)
+        assert pkg.validate_addon_zip(out_zip) == [], f"Expected valid zip under {parent_name}"
+
+    base_zip = tmp_path / "base.zip"
+    pkg.build_addon_zip(repo_root, base_zip)
+
+    bad_cases = [
+        ("zipslip.zip", "addons/godot_livemcp/../../evil.txt", b"evil", "traversal"),
+        ("backslash.zip", r"addons\godot_livemcp\plugin.cfg", b"evil", "backslash"),
+        ("abs_path.zip", "/addons/godot_livemcp/evil.txt", b"evil", "absolute"),
+        ("drive_prefix.zip", "C:/addons/godot_livemcp/evil.txt", b"evil", "drive"),
+        ("pycache_dir.zip", "addons/godot_livemcp/__pycache__/", b"", "forbidden"),
+        ("git_dir.zip", "addons/godot_livemcp/.git/", b"", "forbidden"),
+    ]
+    for zip_name, entry_name, payload, expected_keyword in bad_cases:
+        bad_zip = tmp_path / zip_name
+        with zipfile.ZipFile(base_zip, "r") as src, zipfile.ZipFile(bad_zip, "w") as dst:
+            # Assign filename directly so Python on Windows does not normalize '\' to '/'.
+            zinfo = zipfile.ZipInfo(filename="placeholder")
+            zinfo.filename = entry_name
+            dst.writestr(zinfo, payload)
+            for info in src.infolist():
+                dst.writestr(info, src.read(info.filename))
+        errs = pkg.validate_addon_zip(bad_zip)
+        assert any(expected_keyword in err.lower() for err in errs), (
+            f"Expected {expected_keyword!r} error for {entry_name!r}, got: {errs}"
+        )
 

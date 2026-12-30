@@ -6,7 +6,7 @@ import sys
 import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 ADDON_PREFIX = "addons/godot_livemcp/"
 DEFAULT_OUTPUT_REL = Path("dist") / "godot-livemcp-addon-v0.1.0.zip"
@@ -34,8 +34,9 @@ FORBIDDEN_PARTS = {"__pycache__", ".git", ".pytest_cache", ".venv", ".godot"}
 FORBIDDEN_SUFFIXES = (".pyc", ".pyo", ".tmp")
 
 
-def _should_skip_source_file(rel_posix: str, path: Path) -> bool:
-    parts = set(path.parts)
+def _should_skip_source_file(rel_posix: str, path: Path | None = None) -> bool:
+    _ = path
+    parts = set(PurePosixPath(rel_posix).parts)
     if parts & FORBIDDEN_PARTS:
         return True
     if rel_posix.lower().endswith(FORBIDDEN_SUFFIXES):
@@ -104,17 +105,31 @@ def validate_addon_zip(zip_path: Path) -> list[str]:
         file_names: list[str] = []
         for info in zf.infolist():
             name = info.filename
+            # Python's zipfile normalizes '\' to '/' in info.filename on Windows;
+            # inspect info.orig_filename to reject raw backslash entries on all platforms.
+            raw_name = getattr(info, "orig_filename", name)
+            if not name or not raw_name:
+                errors.append("Empty archive entry path")
+                continue
+            if "\\" in raw_name or "\\" in name:
+                errors.append(f"Backslash path not allowed in archive entry: {raw_name}")
+            if raw_name.startswith("/") or name.startswith("/"):
+                errors.append(f"Absolute path not allowed in archive entry: {raw_name}")
+            if ":" in raw_name or ":" in name:
+                errors.append(f"Drive prefix not allowed in archive entry: {raw_name}")
+            parts = PurePosixPath(name).parts
+            if ".." in parts:
+                errors.append(f"Path traversal component not allowed in archive entry: {raw_name}")
+            if any(part in FORBIDDEN_PARTS for part in parts):
+                errors.append(f"Forbidden path component in archive entry: {raw_name}")
             if info.is_dir():
                 # git archive and GitHub zipballs emit the parent "addons/" directory entry.
-                if name and name != "addons/" and not name.startswith(ADDON_PREFIX):
+                if name != "addons/" and not name.startswith(ADDON_PREFIX):
                     errors.append(f"Directory outside {ADDON_PREFIX}: {name}")
                 continue
             file_names.append(name)
             if not name.startswith(ADDON_PREFIX):
                 errors.append(f"Entry outside {ADDON_PREFIX}: {name}")
-            parts = Path(name).parts
-            if any(part in FORBIDDEN_PARTS for part in parts):
-                errors.append(f"Forbidden path component in archive entry: {name}")
             if name.lower().endswith(FORBIDDEN_SUFFIXES):
                 errors.append(f"Forbidden file suffix in archive entry: {name}")
 
