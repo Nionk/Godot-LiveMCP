@@ -22,6 +22,7 @@ from godot_livemcp.discovery import (
 )
 from godot_livemcp.frame_buffer import FrameRingBuffer
 from godot_livemcp.protocol import (
+    MAX_FRAME_BYTES,
     ProtocolError,
     decode_gav1,
     make_jsonrpc_request,
@@ -272,7 +273,7 @@ class GodotSessionManager:
                 timeout=10.0,
             )
             return info
-        except Exception:
+        except BaseException:
             await self.stop(force_kill=True)
             raise
 
@@ -485,7 +486,11 @@ class GodotSessionManager:
         ws_url = f"ws://{_WS_HOST}:{port}"
         session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout))
         try:
-            ws = await session.ws_connect(ws_url, heartbeat=None, max_msg_size=0)
+            ws = await session.ws_connect(
+                ws_url,
+                heartbeat=None,
+                max_msg_size=MAX_FRAME_BYTES,
+            )
             req_id = self._allocate_req_id()
             auth_params: dict[str, Any] = {
                 "token": token,
@@ -514,7 +519,7 @@ class GodotSessionManager:
             auth_result = parsed.get("result")
             if not isinstance(auth_result, dict) or not auth_result.get("authenticated"):
                 raise GodotClientError(f"Unexpected auth result payload: {auth_result!r}")
-        except Exception:
+        except BaseException:
             await session.close()
             raise
 

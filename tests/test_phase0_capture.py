@@ -11,6 +11,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+import aiohttp
+from aiohttp import web
 import pytest
 from PIL import Image, ImageStat
 
@@ -18,7 +20,7 @@ from godot_livemcp.config import ServerConfig
 from godot_livemcp.discovery import is_pid_alive
 from godot_livemcp.frame_buffer import FrameRingBuffer
 from godot_livemcp.godot_client import GodotRpcError, GodotSessionManager
-from godot_livemcp.protocol import decode_gav1
+from godot_livemcp.protocol import MAX_FRAME_BYTES, decode_gav1
 
 
 def _isolate_sessions_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
@@ -322,3 +324,280 @@ async def test_stdout_stderr_captured_from_managed_launch(
     finally:
         await manager.stop()
         assert _wait_for_pid_exit(managed_pid, timeout=5.0)
+
+
+async def test_launch_cancellation_cleans_up_process_and_drain_tasks(
+    godot_bin: Path,
+    repo_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sessions_dir = _isolate_sessions_dir(monkeypatch, tmp_path)
+    manager = GodotSessionManager(ServerConfig(), FrameRingBuffer())
+    launch_task = asyncio.create_task(
+        manager.launch(
+            project_path=str(repo_root),
+            godot_path=str(godot_bin),
+            headless=True,
+        )
+    )
+    wrapper_pid: int | None = None
+    manifest_pid: int | None = None
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and manager._managed_wrapper_pid is None:
+            await asyncio.sleep(0.01)
+        wrapper_pid = manager._managed_wrapper_pid
+        assert wrapper_pid is not None and wrapper_pid > 0
+
+        launch_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await launch_task
+
+        if sessions_dir.is_dir():
+            for path in sessions_dir.glob("*.json"):
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(data, dict) and isinstance(data.get("pid"), int):
+                        manifest_pid = data["pid"]
+                except (OSError, json.JSONDecodeError):
+                    pass
+
+        assert manager._managed_proc is None
+        assert manager._stdout_task is None
+        assert manager._stderr_task is None
+        assert _wait_for_pid_exit(wrapper_pid, timeout=5.0), (
+            f"Wrapper PID {wrapper_pid} leaked after launch() cancellation"
+        )
+        assert _wait_for_pid_exit(manifest_pid, timeout=5.0), (
+            f"Godot PID {manifest_pid} leaked after launch() cancellation"
+        )
+    finally:
+        if not launch_task.done():
+            launch_task.cancel()
+            try:
+                await launch_task
+            except (asyncio.CancelledError, Exception):
+                pass
+        await manager.stop(force_kill=True)
+        _kill_pid_tree(manifest_pid)
+        _kill_pid_tree(wrapper_pid)
+
+
+async def test_open_and_authenticate_cancellation_closes_client_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    auth_received = asyncio.Event()
+    created_sessions: list[aiohttp.ClientSession] = []
+    real_client_session = aiohttp.ClientSession
+
+    def _tracking_session(*args: Any, **kwargs: Any) -> aiohttp.ClientSession:
+        sess = real_client_session(*args, **kwargs)
+        created_sessions.append(sess)
+        return sess
+
+    monkeypatch.setattr(aiohttp, "ClientSession", _tracking_session)
+
+    async def ws_handler(request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.receive()
+        auth_received.set()
+        await asyncio.sleep(10.0)
+        return ws
+
+    app = web.Application()
+    app.router.add_get("/", ws_handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    assert site._server is not None
+    port = site._server.sockets[0].getsockname()[1]
+
+    manager = GodotSessionManager(ServerConfig(), FrameRingBuffer())
+    auth_task = asyncio.create_task(
+        manager._open_and_authenticate(
+            port=port,
+            token="test-token",
+            manifest=None,
+            force_takeover=False,
+            managed=False,
+            timeout=10.0,
+        )
+    )
+    try:
+        await asyncio.wait_for(auth_received.wait(), timeout=3.0)
+        auth_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await auth_task
+
+        assert len(created_sessions) == 1
+        assert created_sessions[0].closed is True, (
+            "aiohttp.ClientSession leaked when _open_and_authenticate() was cancelled"
+        )
+    finally:
+        await manager.stop()
+        await runner.cleanup()
+
+
+async def test_ws_connect_enforces_max_frame_bytes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorded_max_msg_sizes: list[int | None] = []
+    real_ws_connect = aiohttp.ClientSession.ws_connect
+
+    async def _recording_ws_connect(
+        self: aiohttp.ClientSession,
+        *args: Any,
+        **kwargs: Any,
+    ) -> aiohttp.ClientWebSocketResponse:
+        recorded_max_msg_sizes.append(kwargs.get("max_msg_size"))
+        return await real_ws_connect(self, *args, **kwargs)
+
+    monkeypatch.setattr(aiohttp.ClientSession, "ws_connect", _recording_ws_connect)
+
+    async def ws_handler(request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        msg = await ws.receive_json()
+        await ws.send_json(
+            {
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "result": {"authenticated": True, "godot_version": "4.7.2.stable"},
+            }
+        )
+        await ws.receive()
+        return ws
+
+    app = web.Application()
+    app.router.add_get("/", ws_handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    assert site._server is not None
+    port = site._server.sockets[0].getsockname()[1]
+
+    manager = GodotSessionManager(ServerConfig(), FrameRingBuffer())
+    try:
+        info = await manager._open_and_authenticate(
+            port=port,
+            token="test-token",
+            manifest=None,
+            force_takeover=False,
+            managed=False,
+            timeout=5.0,
+        )
+        assert info["port"] == port
+        assert recorded_max_msg_sizes == [MAX_FRAME_BYTES]
+        assert MAX_FRAME_BYTES == 16 * 1024 * 1024
+    finally:
+        await manager.stop()
+        await runner.cleanup()
+
+
+async def test_stale_capture_response_dropped_across_force_takeover(
+    godot_bin: Path,
+    repo_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sessions_dir = _isolate_sessions_dir(monkeypatch, tmp_path)
+    env = os.environ.copy()
+    env.pop("GODOT_LIVEMCP_DISABLE", None)
+    env.pop("GODOT_LIVEMCP_TOKEN", None)
+    env["GODOT_LIVEMCP_PORT"] = "0"
+
+    log_dir = tmp_path / "takeover_logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    out_file = (log_dir / "stdout.log").open("w", encoding="utf-8")
+    err_file = (log_dir / "stderr.log").open("w", encoding="utf-8")
+    proc = subprocess.Popen(
+        [str(godot_bin), "--path", str(repo_root)],
+        cwd=repo_root,
+        env=env,
+        stdout=out_file,
+        stderr=err_file,
+    )
+    godot_pid: int | None = None
+    try:
+        manifest = _wait_for_manifest(sessions_dir, timeout=20.0)
+        godot_pid = manifest["pid"]
+        url = f"ws://127.0.0.1:{manifest['port']}"
+        token = manifest["token"]
+
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+            ws1 = await session.ws_connect(url, max_msg_size=MAX_FRAME_BYTES)
+            await ws1.send_json(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "auth",
+                    "params": {
+                        "token": token,
+                        "client_name": "client-a",
+                        "protocol_version": 1,
+                    },
+                }
+            )
+            r1 = await asyncio.wait_for(ws1.receive_json(), timeout=3.0)
+            assert r1["result"]["authenticated"] is True
+
+            # Pre-open ws2 so takeover lands immediately after ws1 queues captures.
+            ws2 = await session.ws_connect(url, max_msg_size=MAX_FRAME_BYTES)
+            for req_id in range(101, 106):
+                await ws1.send_json(
+                    {"jsonrpc": "2.0", "id": req_id, "method": "view.capture_once"}
+                )
+            await ws2.send_json(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "auth",
+                    "params": {
+                        "token": token,
+                        "client_name": "client-b",
+                        "protocol_version": 1,
+                        "force_takeover": True,
+                    },
+                }
+            )
+            r2 = await asyncio.wait_for(ws2.receive_json(), timeout=3.0)
+            assert r2["result"]["authenticated"] is True
+
+            # Send ping with id=200 and ensure none of client-a's stale capture IDs leak onto ws2.
+            await ws2.send_json({"jsonrpc": "2.0", "id": 200, "method": "ping"})
+            deadline = time.monotonic() + 0.6
+            received_ids: list[Any] = []
+            while time.monotonic() < deadline:
+                remaining = max(0.05, deadline - time.monotonic())
+                try:
+                    msg = await asyncio.wait_for(ws2.receive(), timeout=remaining)
+                except asyncio.TimeoutError:
+                    break
+                if msg.type == aiohttp.WSMsgType.TEXT:
+                    payload = json.loads(msg.data)
+                    received_ids.append(payload.get("id"))
+                    assert payload.get("id") not in range(101, 106), (
+                        f"Stale client-a capture leaked to client-b: {payload!r}"
+                    )
+                    assert "jpeg_base64" not in str(payload), (
+                        f"Stale JPEG payload leaked to client-b: {payload!r}"
+                    )
+            assert 200 in received_ids
+
+            await ws2.close()
+            await ws1.close()
+    finally:
+        _kill_pid_tree(godot_pid)
+        _kill_pid_tree(proc.pid)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+        out_file.close()
+        err_file.close()
+        assert _wait_for_pid_exit(godot_pid, timeout=5.0)

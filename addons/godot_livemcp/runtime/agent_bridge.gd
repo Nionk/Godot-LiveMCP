@@ -18,6 +18,7 @@ var _viewer_active: bool = false
 var _manifest_status: String = "listening"
 var _manifest_dirty: bool = false
 var _cleaned_up: bool = false
+var _client_generation: int = 0
 
 
 func _ready() -> void:
@@ -196,9 +197,10 @@ func _handle_view_capture_once(req_id: Variant, params: Dictionary) -> void:
 	if raw_quality is float or raw_quality is int:
 		quality = float(raw_quality)
 
+	var req_generation: int = _client_generation
 	_view_rig.capture_agent_frame(
 		func(ok: bool, payload: Dictionary) -> void:
-			if _ws_server == null:
+			if _ws_server == null or req_generation != _client_generation or not _ws_server.has_active_client():
 				return
 			if ok:
 				_ws_server.send_result(req_id, payload)
@@ -213,6 +215,7 @@ func _handle_view_capture_once(req_id: Variant, params: Dictionary) -> void:
 
 
 func _on_client_authenticated(client_name: String, viewer_url: Variant) -> void:
+	_client_generation += 1
 	_connected_client_name = client_name
 	_viewer_url = viewer_url
 	_viewer_active = false
@@ -221,6 +224,7 @@ func _on_client_authenticated(client_name: String, viewer_url: Variant) -> void:
 
 
 func _on_client_disconnected() -> void:
+	_client_generation += 1
 	if _view_rig != null:
 		_view_rig.set_stream_enabled(false)
 	set_viewer_active(false)
