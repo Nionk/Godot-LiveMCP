@@ -177,3 +177,27 @@ def test_python_wheel_bundles_viewer_static_assets(
         assert any(
             re.search(r"\bmcp\s*>=\s*2\.0\b", line, re.IGNORECASE) for line in requires_lines
         ), f"Expected mcp>=2.0 in wheel METADATA Requires-Dist, got: {requires_lines}"
+
+
+def test_validate_addon_zip_accepts_git_archive_parent_dir_and_rejects_strays(
+    repo_root: Path, tmp_path: Path
+) -> None:
+    pkg = _load_package_addon_module(repo_root)
+    base_zip = tmp_path / "base.zip"
+    pkg.build_addon_zip(repo_root, base_zip)
+
+    with_parent_dir = tmp_path / "with_parent.zip"
+    with zipfile.ZipFile(base_zip, "r") as src, zipfile.ZipFile(with_parent_dir, "w") as dst:
+        dst.writestr("addons/", b"")
+        for info in src.infolist():
+            dst.writestr(info, src.read(info.filename))
+    assert pkg.validate_addon_zip(with_parent_dir) == []
+
+    with_stray_dir = tmp_path / "with_stray.zip"
+    with zipfile.ZipFile(base_zip, "r") as src, zipfile.ZipFile(with_stray_dir, "w") as dst:
+        dst.writestr("demo/", b"")
+        for info in src.infolist():
+            dst.writestr(info, src.read(info.filename))
+    stray_errors = pkg.validate_addon_zip(with_stray_dir)
+    assert any("demo/" in err for err in stray_errors), f"Expected stray dir error, got: {stray_errors}"
+

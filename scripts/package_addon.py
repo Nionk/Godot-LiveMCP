@@ -105,7 +105,8 @@ def validate_addon_zip(zip_path: Path) -> list[str]:
         for info in zf.infolist():
             name = info.filename
             if info.is_dir():
-                if name and not name.startswith(ADDON_PREFIX):
+                # git archive and GitHub zipballs emit the parent "addons/" directory entry.
+                if name and name != "addons/" and not name.startswith(ADDON_PREFIX):
                     errors.append(f"Directory outside {ADDON_PREFIX}: {name}")
                 continue
             file_names.append(name)
