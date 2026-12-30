@@ -3,12 +3,37 @@ extends EditorPlugin
 
 const AUTOLOAD_NAME: String = "GodotLiveMCP"
 const AUTOLOAD_PATH: String = "res://addons/godot_livemcp/runtime/bridge_entry.gd"
+const EXPORT_STRIPPER_SCRIPT: Script = preload("res://addons/godot_livemcp/export_stripper.gd")
+const DOCK_SCRIPT: Script = preload("res://addons/godot_livemcp/editor/dock.gd")
+const DOCK_TITLE: String = "LiveMCP"
+
+var _export_stripper: EditorExportPlugin = null
+var _dock: Control = null
 
 
 func _enter_tree() -> void:
 	_register_project_settings()
 	if not ProjectSettings.has_setting("autoload/" + AUTOLOAD_NAME):
 		add_autoload_singleton(AUTOLOAD_NAME, AUTOLOAD_PATH)
+
+	_export_stripper = EXPORT_STRIPPER_SCRIPT.new() as EditorExportPlugin
+	if _export_stripper != null:
+		add_export_plugin(_export_stripper)
+
+	_dock = DOCK_SCRIPT.new() as Control
+	if _dock != null:
+		add_control_to_bottom_panel(_dock, DOCK_TITLE)
+
+
+func _exit_tree() -> void:
+	if _export_stripper != null:
+		remove_export_plugin(_export_stripper)
+		_export_stripper = null
+
+	if _dock != null:
+		remove_control_from_bottom_panel(_dock)
+		_dock.queue_free()
+		_dock = null
 
 
 func _enable_plugin() -> void:
