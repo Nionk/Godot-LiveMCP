@@ -85,6 +85,42 @@ def test_find_godot_prefers_console_exe_on_windows(
     assert find_godot_binary(None, config_dir=empty_cfg) == console_exe
 
 
+def test_find_godot_sorts_semver_without_arch_digits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    program_files = tmp_path / "Program Files"
+    names = [
+        "Godot_v4.4.1-stable_win64_console.exe",
+        "Godot_v4.7-stable_win64_console.exe",
+        "Godot_v4.7.2-stable_win64_console.exe",
+        "godot_console.exe",
+    ]
+    created: dict[str, Path] = {}
+    for name in names:
+        install_dir = program_files / name.replace("_console", "")
+        install_dir.mkdir(parents=True)
+        exe = install_dir / name
+        exe.write_bytes(b"console")
+        created[name] = exe
+
+    empty_cfg = tmp_path / "empty_cfg"
+    monkeypatch.delenv("GODOT_BIN", raising=False)
+    monkeypatch.setattr(config, "_is_windows", lambda: True)
+    monkeypatch.setattr(config.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(config, "_windows_search_roots", lambda: [program_files])
+
+    assert (
+        find_godot_binary(None, config_dir=empty_cfg)
+        == created["Godot_v4.7.2-stable_win64_console.exe"]
+    )
+
+    created["Godot_v4.7.2-stable_win64_console.exe"].unlink()
+    assert (
+        find_godot_binary(None, config_dir=empty_cfg)
+        == created["Godot_v4.7-stable_win64_console.exe"]
+    )
+
+
 def test_generate_token_length_64_hex() -> None:
     first = generate_token()
     second = generate_token()

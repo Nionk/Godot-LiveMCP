@@ -9,7 +9,7 @@ import secrets
 from dataclasses import dataclass
 from pathlib import Path
 
-_VERSION_RE = re.compile(r"(\d+)")
+_VERSION_RE = re.compile(r"(?:^|[^0-9])v?(\d+)\.(\d+)(?:\.(\d+))?")
 _GODOT_BIN_ENV = "GODOT_BIN"
 _APP_DIR_NAME = "godot-livemcp"
 _CONFIG_FILENAME = "config.json"
@@ -94,11 +94,14 @@ def _prefer_console_sibling(path: Path) -> Path:
     return path
 
 
-def _version_sort_key(name: str) -> tuple[int, int, int, int]:
-    parts = [int(match) for match in _VERSION_RE.findall(name)[:4]]
-    while len(parts) < 4:
-        parts.append(0)
-    return (-parts[0], -parts[1], -parts[2], -parts[3])
+def _version_sort_key(name: str) -> tuple[int, int, int]:
+    match = _VERSION_RE.search(name)
+    if match is None:
+        return (0, 0, 0)
+    major = int(match.group(1))
+    minor = int(match.group(2))
+    patch = int(match.group(3)) if match.group(3) is not None else 0
+    return (-major, -minor, -patch)
 
 
 def _windows_search_roots() -> list[Path]:
