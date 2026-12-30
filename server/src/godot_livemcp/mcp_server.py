@@ -386,4 +386,93 @@ def create_mcp_server(
 
         return [TextContent(type="text", text=json.dumps(result))]
 
+    @mcp.tool()
+    async def godot_scene_tree(
+        root_path: str = "/root",
+        max_depth: int = 4,
+        class_filter: str = "",
+        group_filter: str = "",
+        max_nodes: int = 250,
+    ) -> dict[str, Any]:
+        """Inspect a bounded, filterable snapshot of the live SceneTree."""
+        params: dict[str, Any] = {
+            "root_path": root_path,
+            "max_depth": int(max_depth),
+            "class_filter": class_filter,
+            "group_filter": group_filter,
+            "max_nodes": int(max_nodes),
+        }
+        return await session.rpc("telemetry.scene_tree", params, timeout=5.0)
+
+    @mcp.tool()
+    async def godot_inspect_node(
+        node_path: str,
+        properties: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Inspect properties of a live node using Variant-safe JSON serialization."""
+        params: dict[str, Any] = {"node_path": node_path}
+        if properties is not None:
+            params["properties"] = properties
+        return await session.rpc("telemetry.inspect_node", params, timeout=5.0)
+
+    @mcp.tool()
+    async def godot_telemetry(
+        include_performance: bool = True,
+        include_custom: bool = True,
+        snapshot_at_physics_end: bool = True,
+    ) -> dict[str, Any]:
+        """Return Performance monitors, custom monitors, and agent_telemetry providers."""
+        params: dict[str, Any] = {
+            "include_performance": bool(include_performance),
+            "include_custom": bool(include_custom),
+            "snapshot_at_physics_end": bool(snapshot_at_physics_end),
+        }
+        return await session.rpc("telemetry.snapshot", params, timeout=5.0)
+
+    @mcp.tool()
+    async def godot_physics_query(
+        space: str,
+        query_type: str,
+        origin: list[float] | dict[str, float],
+        target: list[float] | dict[str, float] | None = None,
+        radius: float | None = None,
+        collision_mask: int = 0xFFFFFFFF,
+        exclude_paths: list[str] | None = None,
+        collide_with_areas: bool = False,
+        collide_with_bodies: bool = True,
+    ) -> dict[str, Any]:
+        """Run a 3D or 2D raycast or sphere/circle overlap query on the next physics tick."""
+        params: dict[str, Any] = {
+            "space": space,
+            "query_type": query_type,
+            "origin": origin,
+            "collision_mask": int(collision_mask),
+            "exclude_paths": list(exclude_paths) if exclude_paths is not None else [],
+            "collide_with_areas": bool(collide_with_areas),
+            "collide_with_bodies": bool(collide_with_bodies),
+        }
+        if target is not None:
+            params["target"] = target
+        if radius is not None:
+            params["radius"] = float(radius)
+        return await session.rpc("telemetry.physics_query", params, timeout=5.0)
+
+    @mcp.tool()
+    async def godot_call_method(
+        node_path: str,
+        method: str,
+        args: list[Any] | None = None,
+    ) -> dict[str, Any]:
+        """Invoke a method on a node (requires allow_call_method=true and unpaused agent)."""
+        blocked = pause_gate.check_mutating_allowed("godot_call_method")
+        if blocked is not None:
+            return blocked
+
+        params: dict[str, Any] = {
+            "node_path": node_path,
+            "method": method,
+            "args": list(args) if args is not None else [],
+        }
+        return await session.rpc("debug.call_method", params, timeout=5.0)
+
     return mcp

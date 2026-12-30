@@ -5,6 +5,7 @@ const WsServer := preload("res://addons/godot_livemcp/runtime/ws_server.gd")
 const ViewRig := preload("res://addons/godot_livemcp/runtime/view_rig.gd")
 const InputDriver := preload("res://addons/godot_livemcp/runtime/input_driver.gd")
 const TimeController := preload("res://addons/godot_livemcp/runtime/time_controller.gd")
+const Telemetry := preload("res://addons/godot_livemcp/runtime/telemetry.gd")
 
 const DEFAULT_PORT: int = 18765
 
@@ -13,6 +14,7 @@ var _ws_server: WsServer = null
 var _view_rig: ViewRig = null
 var _input_driver: InputDriver = null
 var _time_controller: TimeController = null
+var _telemetry: Telemetry = null
 var _telemetry_providers: Dictionary = {}
 var _virtual_mouse_position: Vector2 = Vector2.ZERO
 var _active: bool = false
@@ -46,10 +48,18 @@ func _ready() -> void:
 	_ws_server.register_handler("input.run_sequence", _handle_input_run_sequence)
 	_ws_server.register_handler("input.cancel_all", _handle_input_cancel_all)
 	_ws_server.register_handler("time.control", _handle_time_control)
+	_ws_server.register_handler("telemetry.scene_tree", _handle_telemetry_scene_tree)
+	_ws_server.register_handler("telemetry.inspect_node", _handle_telemetry_inspect_node)
+	_ws_server.register_handler("telemetry.snapshot", _handle_telemetry_snapshot)
+	_ws_server.register_handler("telemetry.physics_query", _handle_telemetry_physics_query)
+	_ws_server.register_handler("debug.call_method", _handle_debug_call_method)
 
 	_view_rig = ViewRig.new(self, _ws_server)
 	_input_driver = InputDriver.new(self, _capture_for_subsystem)
 	_time_controller = TimeController.new(self, _capture_for_subsystem)
+	_telemetry = Telemetry.new(self)
+	for key: Variant in _telemetry_providers.keys():
+		_telemetry.register_provider(str(key), _telemetry_providers[key] as Callable)
 	_view_rig.set_active_actions_provider(_input_driver.get_active_actions)
 
 	var bound_port: int = _ws_server.start(preferred_port, token, _build_auth_metadata)
@@ -57,6 +67,8 @@ func _ready() -> void:
 		_input_driver.cancel_all(true)
 		_input_driver = null
 		_time_controller = null
+		_telemetry.shutdown()
+		_telemetry = null
 		_view_rig.shutdown()
 		_view_rig = null
 		_ws_server = null
@@ -68,6 +80,8 @@ func _ready() -> void:
 		_input_driver.cancel_all(true)
 		_input_driver = null
 		_time_controller = null
+		_telemetry.shutdown()
+		_telemetry = null
 		_view_rig.shutdown()
 		_view_rig = null
 		_ws_server.stop()
@@ -92,6 +106,8 @@ func _physics_process(_delta: float) -> void:
 		_input_driver.on_physics_tick()
 	if _time_controller != null:
 		_time_controller.on_physics_tick()
+	if _telemetry != null:
+		_telemetry.on_physics_tick()
 
 
 func _notification(what: int) -> void:
@@ -123,13 +139,19 @@ func register_telemetry(key: String, provider: Callable) -> void:
 	if key.is_empty() or not provider.is_valid():
 		return
 	_telemetry_providers[key] = provider
+	if _telemetry != null:
+		_telemetry.register_provider(key, provider)
 
 
 func unregister_telemetry(key: String) -> void:
 	_telemetry_providers.erase(key)
+	if _telemetry != null:
+		_telemetry.unregister_provider(key)
 
 
 func get_telemetry_providers() -> Dictionary:
+	if _telemetry != null:
+		return _telemetry.get_providers()
 	return _telemetry_providers.duplicate()
 
 
@@ -346,6 +368,61 @@ func _handle_time_control(req_id: Variant, params: Dictionary) -> void:
 	)
 
 
+func _handle_telemetry_scene_tree(req_id: Variant, params: Dictionary) -> void:
+	if _ws_server == null or _telemetry == null:
+		return
+	_send_telemetry_sync_reply(req_id, _telemetry.scene_tree(params))
+
+
+func _handle_telemetry_inspect_node(req_id: Variant, params: Dictionary) -> void:
+	if _ws_server == null or _telemetry == null:
+		return
+	_send_telemetry_sync_reply(req_id, _telemetry.inspect_node(params))
+
+
+func _handle_telemetry_snapshot(req_id: Variant, params: Dictionary) -> void:
+	if _ws_server == null or _telemetry == null:
+		return
+	var req_generation: int = _client_generation
+	_telemetry.request_snapshot(
+		params,
+		func(ok: bool, payload: Dictionary) -> void:
+			_send_async_rpc_reply(req_id, req_generation, ok, payload, Telemetry.ERR_INVALID_TELEMETRY_PARAMS, "INVALID_TELEMETRY_PARAMS")
+	)
+
+
+func _handle_telemetry_physics_query(req_id: Variant, params: Dictionary) -> void:
+	if _ws_server == null or _telemetry == null:
+		return
+	var req_generation: int = _client_generation
+	_telemetry.request_physics_query(
+		params,
+		func(ok: bool, payload: Dictionary) -> void:
+			_send_async_rpc_reply(req_id, req_generation, ok, payload, Telemetry.ERR_INVALID_TELEMETRY_PARAMS, "INVALID_TELEMETRY_PARAMS")
+	)
+
+
+func _handle_debug_call_method(req_id: Variant, params: Dictionary) -> void:
+	if _ws_server == null or _telemetry == null:
+		return
+	_send_telemetry_sync_reply(req_id, _telemetry.call_method(params))
+
+
+func _send_telemetry_sync_reply(req_id: Variant, outcome: Dictionary) -> void:
+	if _ws_server == null:
+		return
+	if bool(outcome.get("ok", false)):
+		_ws_server.send_result(req_id, outcome["result"])
+		return
+	var err_obj: Dictionary = outcome.get("error", {}) as Dictionary
+	_ws_server.send_error(
+		req_id,
+		int(err_obj.get("code", Telemetry.ERR_INVALID_TELEMETRY_PARAMS)),
+		str(err_obj.get("message", "INVALID_TELEMETRY_PARAMS")),
+		err_obj.get("data", null)
+	)
+
+
 func _send_async_rpc_reply(
 	req_id: Variant,
 	req_generation: int,
@@ -380,6 +457,8 @@ func _on_client_disconnected() -> void:
 		_input_driver.cancel_all(true)
 	if _time_controller != null:
 		_time_controller.on_client_disconnected()
+	if _telemetry != null:
+		_telemetry.on_client_disconnected()
 	if _view_rig != null:
 		_view_rig.on_client_disconnected()
 	set_viewer_active(false)
@@ -408,6 +487,9 @@ func _cleanup() -> void:
 	if _time_controller != null:
 		_time_controller.on_client_disconnected()
 		_time_controller = null
+	if _telemetry != null:
+		_telemetry.shutdown()
+		_telemetry = null
 	if _view_rig != null:
 		_view_rig.shutdown()
 		_view_rig = null
