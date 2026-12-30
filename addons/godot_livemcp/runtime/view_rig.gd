@@ -111,6 +111,7 @@ var _inherited_cull_mask: int = 0xFFFFF
 var _has_inherited_cull_mask: bool = false
 var _inherited_environment: Environment = null
 var _inherited_attributes: CameraAttributes = null
+var _last_auto_frame_bounds: Dictionary = {}
 
 var _sub_viewport_2d: SubViewport = null
 var _camera_2d: Camera2D = null
@@ -1337,6 +1338,7 @@ func _apply_camera_3d_config(cfg: Dictionary, reset_inherited: bool) -> void:
 
 	var cam_mode: String = str(cfg.get("camera_mode", "orbit_3d"))
 	var offset_vec: Vector3 = _to_vector3(cfg.get("offset", null), Vector3.ZERO)
+	_last_auto_frame_bounds = {}
 
 	if cam_mode == "free_3d":
 		var pos_val: Variant = cfg.get("position", null)
@@ -1363,11 +1365,37 @@ func _apply_camera_3d_config(cfg: Dictionary, reset_inherited: bool) -> void:
 			target_anchor = _to_vector3(cfg.get("target_pos", null), Vector3.ZERO)
 		var target_world: Vector3 = target_anchor + offset_vec
 
-		var yaw_deg: float = float(cfg.get("yaw_deg", 0.0))
+		var yaw_deg: float = float(cfg.get("yaw_deg", 180.0))
 		if bool(cfg.get("follow_target_yaw", false)) and target_node != null:
 			yaw_deg += rad_to_deg(target_node.global_rotation.y)
 		var pitch_deg: float = clampf(float(cfg.get("pitch_deg", 10.0)), -90.0, 90.0)
 		var distance: float = maxf(0.1, float(cfg.get("distance", 6.0)))
+
+		if bool(cfg.get("auto_frame", false)) and target_node != null:
+			var bounds_res: Dictionary = _compute_node_3d_visual_bounds(target_node)
+			if bool(bounds_res.get("valid", false)):
+				var bounds_aabb: AABB = bounds_res["aabb"] as AABB
+				var bounds_center: Vector3 = bounds_aabb.get_center()
+				var radius: float = maxf(0.25, bounds_aabb.size.length() * 0.5)
+				var margin: float = clampf(float(cfg.get("auto_frame_margin", 1.35)), 1.05, 3.0)
+				target_world = bounds_center + offset_vec
+				var vp_size: Vector2i = _sub_viewport_3d.size if (_sub_viewport_3d != null and is_instance_valid(_sub_viewport_3d)) else _resolve_detached_size(cfg)
+				var aspect: float = maxf(0.2, float(vp_size.x) / maxf(1.0, float(vp_size.y)))
+				if proj == "orthogonal":
+					_camera_3d.size = maxf(0.5, radius * 2.0 * margin)
+					distance = maxf(distance, radius * 2.5 + 1.0)
+				else:
+					var half_v: float = deg_to_rad(_camera_3d.fov * 0.5)
+					var half_h: float = atan(tan(half_v) * aspect)
+					var min_half: float = maxf(0.08, minf(half_v, half_h))
+					distance = maxf(0.2, (radius / sin(min_half)) * margin)
+				_last_auto_frame_bounds = {
+					"center": [bounds_center.x, bounds_center.y, bounds_center.z],
+					"size": [bounds_aabb.size.x, bounds_aabb.size.y, bounds_aabb.size.z],
+					"radius": radius,
+					"distance": distance,
+					"margin": margin,
+				}
 
 		var yaw_rad: float = deg_to_rad(yaw_deg)
 		var pitch_rad: float = deg_to_rad(pitch_deg)
@@ -1551,7 +1579,41 @@ func _read_camera_3d_pose(cam3d: Camera3D, include_inheritance: bool) -> Diction
 		pose["cull_mask_matched"] = main_cam != null and cam3d.cull_mask == main_cam.cull_mask
 		pose["environment_matched"] = main_cam != null and cam3d.environment == main_cam.environment
 		pose["attributes_matched"] = main_cam != null and cam3d.attributes == main_cam.attributes
+		if not _last_auto_frame_bounds.is_empty():
+			pose["auto_frame_bounds"] = _last_auto_frame_bounds.duplicate(true)
 	return pose
+
+
+static func _compute_node_3d_visual_bounds(root: Node3D) -> Dictionary:
+	var queue: Array[Node] = [root]
+	var visited_count: int = 0
+	var has_bounds: bool = false
+	var merged: AABB = AABB()
+
+	while not queue.is_empty() and visited_count < 128:
+		var cur: Node = queue.pop_front() as Node
+		if cur == null or not is_instance_valid(cur):
+			continue
+		visited_count += 1
+		if cur is VisualInstance3D:
+			var vis: VisualInstance3D = cur as VisualInstance3D
+			if vis.visible:
+				var local_box: AABB = vis.get_aabb()
+				if local_box.size.length_squared() > 0.000001:
+					var xf: Transform3D = vis.global_transform
+					for corner_idx: int in range(8):
+						var world_pt: Vector3 = xf * local_box.get_endpoint(corner_idx)
+						if not has_bounds:
+							merged = AABB(world_pt, Vector3.ZERO)
+							has_bounds = true
+						else:
+							merged = merged.expand(world_pt)
+		for c_idx: int in range(cur.get_child_count()):
+			var child: Node = cur.get_child(c_idx)
+			if child != null and is_instance_valid(child):
+				queue.append(child)
+
+	return {"valid": has_bounds, "aabb": merged}
 
 
 static func _read_camera_2d_pose(cam2d: Camera2D) -> Dictionary:
@@ -1643,6 +1705,8 @@ static func _make_default_config() -> Dictionary:
 		"distance": 6.0,
 		"offset": [0.0, 0.0, 0.0],
 		"follow_target_yaw": false,
+		"auto_frame": false,
+		"auto_frame_margin": 1.35,
 		"projection": "perspective",
 		"fov": 60.0,
 		"ortho_size": 10.0,
@@ -1762,6 +1826,10 @@ static func _merge_view_config(base: Dictionary, partial: Dictionary) -> Diction
 		next["offset"] = partial["offset"]
 	if partial.has("follow_target_yaw") and partial["follow_target_yaw"] is bool:
 		next["follow_target_yaw"] = partial["follow_target_yaw"] as bool
+	if partial.has("auto_frame") and partial["auto_frame"] is bool:
+		next["auto_frame"] = partial["auto_frame"] as bool
+	if partial.has("auto_frame_margin") and _is_number(partial["auto_frame_margin"]):
+		next["auto_frame_margin"] = clampf(float(partial["auto_frame_margin"]), 1.05, 3.0)
 
 	if partial.has("projection") and partial["projection"] != null:
 		var raw_proj: Variant = partial["projection"]

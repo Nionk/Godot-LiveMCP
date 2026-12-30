@@ -26,6 +26,7 @@ EXPECTED_MCP_TOOLS = {
     "godot_list_sessions",
     "godot_connect",
     "godot_stop",
+    "godot_reload_scene",
     "godot_open_viewer",
     "godot_set_view",
     "godot_look",
@@ -356,7 +357,7 @@ async def test_godot_logs_4_4_fallback_and_all_18_tools_registered() -> None:
     tools = await mcp.list_tools()
     tool_names = {tool.name for tool in tools}
     assert tool_names == EXPECTED_MCP_TOOLS
-    assert len(tool_names) == 18
+    assert len(tool_names) == 19
 
     # Disconnected fallback reads Companion process logs cleanly.
     res = await mcp.call_tool("godot_logs", {"since_id": 0, "level": "error", "limit": 10})

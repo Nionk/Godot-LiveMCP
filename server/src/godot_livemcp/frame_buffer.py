@@ -14,7 +14,8 @@ _TILE_GUTTER = 4
 _BADGE_MARGIN = 8
 _BADGE_PAD_X = 6
 _BADGE_PAD_Y = 3
-_MAX_CONTACT_SHEET_FRAMES = 9
+_DEFAULT_CONTACT_SHEET_FRAMES = 9
+_MAX_CONTACT_SHEET_FRAMES = 16
 
 
 class FrameRingBuffer:
@@ -91,23 +92,39 @@ def _grid_dimensions(count: int) -> tuple[int, int]:
         return 2, 2
     if count <= 6:
         return 3, 2
-    return 3, 3
+    if count <= 9:
+        return 3, 3
+    if count <= 12:
+        return 4, 3
+    return 4, 4
 
 
 def stitch_contact_sheet(
     frames: list[Gav1Frame],
     labels: list[str] | None = None,
+    *,
+    max_frames: int = _DEFAULT_CONTACT_SHEET_FRAMES,
+    max_sheet_width: int | None = None,
 ) -> bytes:
-    """Stitch 1..9 frames into a labeled JPEG contact sheet."""
+    """Stitch 1..16 frames into a labeled JPEG contact sheet."""
     if not frames:
         raise ValueError("At least one frame is required to stitch a contact sheet")
 
-    selected = list(frames)[:_MAX_CONTACT_SHEET_FRAMES]
+    clamped_max = max(1, min(_MAX_CONTACT_SHEET_FRAMES, int(max_frames)))
+    selected = list(frames)[:clamped_max]
     selected_labels = labels[: len(selected)] if labels is not None else None
 
     decoded = [_decode_rgb(frame.jpeg_bytes) for frame in selected]
     tile_w, tile_h = decoded[0].size
     cols, rows = _grid_dimensions(len(decoded))
+
+    if max_sheet_width is not None and max_sheet_width > 0:
+        avail_w = max(120 * cols, int(max_sheet_width) - (cols + 1) * _TILE_GUTTER)
+        max_tile_w = avail_w // cols
+        if tile_w > max_tile_w and tile_w > 0:
+            scale = max_tile_w / float(tile_w)
+            tile_w = max(120, int(round(tile_w * scale)))
+            tile_h = max(68, int(round(tile_h * scale)))
 
     sheet_w = cols * tile_w + (cols + 1) * _TILE_GUTTER
     sheet_h = rows * tile_h + (rows + 1) * _TILE_GUTTER

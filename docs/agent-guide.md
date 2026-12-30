@@ -67,9 +67,10 @@ Use `godot_run_sequence` to execute smooth multi-step actions inside Godot's `_p
 }
 ```
 
-- Set `pause_after: true` when you want the physics world to freeze on the exact final tick so you can inspect the pose from other angles (`godot_set_view` + `godot_look`) without time drifting away. Call `godot_time_control(command="resume")` when finished.
-- Set `record_telemetry: "on_capture"` to attach synchronized `"agent_telemetry"` provider snapshots to every frame in `frames`, or `record_telemetry: "per_tick"` (with optional `telemetry_interval_ticks` and `max_telemetry_samples`) to capture a tick-by-tick numeric series.
-- Step objects accept `type` (or alias `kind`) for `action`, `key`, `mouse_move`, `mouse_button`, `mouse_click`, `mouse_drag`, `mouse_wheel`, `capture`, or `wait`.
+- Set `pause_after: true` when you want the physics world to freeze on the exact final tick so you can inspect the pose from other angles (`godot_look(views=["front", "side_right", "top", "three_quarter"], ...)`). Call `godot_time_control(command="resume")` or `godot_reload_scene()` when finished.
+- Set `record_telemetry: "on_capture"` or `"per_tick"`, or pass `track_nodes: ["/root/Main3D/Player"]` (or `{"/root/Main3D/Player": ["global_position.x", "velocity"]}`) to automatically record node state on every capture without modifying game scripts.
+- Use `{"type": "burst", "frames": 8, "every_ticks": 2, "label": "hit"}` (with `max_captures` up to `16`) to capture a dense window around an impact/landing without wasting frames on the approach, and `{"type": "marker", "label": "turn_start"}` to stamp readable labels onto timeline events and interval captures.
+- Step objects accept `type` (or alias `kind`) for `action`, `key`, `mouse_move`, `mouse_button`, `mouse_click`, `mouse_drag`, `mouse_wheel`, `capture`, `burst`, `marker`, or `wait`. For resolution-independent mouse clicks/drags, pass `norm_pos: [0..1, 0..1]` (`from_norm`/`to_norm`) or `world_pos: [x, y, z]` (`[x, y]` in 2D).
 
 For single timed holds with deterministic completion (`wait=true` is the default):
 
@@ -107,6 +108,8 @@ Use `godot_set_view` with `detached_3d` and `orbit_3d`:
 }
 ```
 
+- **Auto-frame any target by visual AABB:** pass `auto_frame: true` (and optional `auto_frame_margin: 1.35`) in `detached_3d` `orbit_3d` with `target_path` so both tiny props and huge bosses are centered and sized automatically.
+- **Same-tick multi-angle sheet in one call:** call `godot_look(views=["front", "side_right", "top", "three_quarter"], view_override={"target_path": "/root/Main3D/Player", "auto_frame": true}, freeze_tick=true)` to capture 2 to 4 views on the exact same frozen tick as one labeled JPEG contact sheet.
 - **Zoom in / out by distance:** lower `distance` (e.g. `10.5` -> `5.5` -> `2.1`).
 - **Optical telephoto zoom:** lower `fov` (e.g. `60.0` -> `24.0`).
 - **Switch angles cleanly (Godot `-Z` forward convention):** `front` places the camera on the `-Z` side looking at the character's front face, `back` sits behind at `+Z`, `side_right` at `+X`, `side_left` at `-X`, `three_quarter` at front-right (`+X, -Z`), `low_angle` at front-low, and `top` overhead (or pass explicit `yaw_deg`, `pitch_deg`, `offset`, `follow_target_yaw=true`).
@@ -151,8 +154,10 @@ When diagnosing jitter, tunneling, ground contacts, or animation transitions:
 
 ### Recipe E: Runtime Error and Physics Collision Diagnosis
 
-- **Logs and backtraces (Godot 4.5+ `Logger`, 4.4 stdout/stderr fallback):**
-  `godot_logs(since_id=0, level="error", limit=50)` (pass `last_id` as `since_id` on subsequent polls to read only new entries).
+- **Logs, substring filter, and counts (Godot 4.5+ `Logger`, 4.4 stdout/stderr fallback):**
+  `godot_logs(since_id=0, level="all", contains="shader", limit=50)` returns `counts: {"info": ..., "warning": ..., "error": ...}` for one-line error status checks (pass `last_id` as `since_id` on subsequent polls).
+- **Clean A/B scene reset:**
+  `godot_reload_scene()` reloads the active scene (or pass `scene_path="res://..."` to switch scenes safely) and cancels held inputs without requiring `allow_call_method=true`.
 - **3D ground or wall check:**
   ```json
   {
@@ -165,8 +170,8 @@ When diagnosing jitter, tunneling, ground contacts, or animation transitions:
     }
   }
   ```
-- **Node state inspection:**
-  `godot_inspect_node(node_path="/root/Main3D/Player", properties=["global_position", "velocity"])`.
+- **Node state inspection (including nested Resources and path expressions):**
+  `godot_inspect_node(node_path="/root/Main3D/Player", properties=["global_position.x", "velocity", "stats.hp", "legs[0].phase"], object_depth=1)`.
 
 ---
 

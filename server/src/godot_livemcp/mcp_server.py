@@ -65,8 +65,13 @@ SequenceStepType = Literal[
     "mouse_drag",
     "mouse_wheel",
     "capture",
+    "burst",
+    "marker",
     "wait",
 ]
+_ORBIT_PRESET_SET = frozenset(
+    {"front", "back", "side_right", "side_left", "top", "three_quarter", "low_angle"}
+)
 TelemetryRecordMode = Literal["none", "on_capture", "per_tick"]
 TimeCommand = Literal["pause", "resume", "set_time_scale", "step_ticks"]
 PhysicsSpace = Literal["3d", "2d"]
@@ -83,7 +88,7 @@ class SequenceStep(BaseModel):
         default=None,
         description=(
             "Step type: 'action', 'key', 'mouse_move', 'mouse_button', "
-            "'mouse_click', 'mouse_drag', 'mouse_wheel', 'capture', or 'wait'."
+            "'mouse_click', 'mouse_drag', 'mouse_wheel', 'capture', 'burst', 'marker', or 'wait'."
         ),
     )
     kind: SequenceStepType | None = Field(
@@ -132,16 +137,40 @@ class SequenceStep(BaseModel):
     )
     position: list[float] | None = Field(
         default=None,
-        description="Viewport [x, y] coordinates for mouse events.",
+        description="Viewport pixel [x, y] coordinates for mouse events.",
+    )
+    norm_pos: list[float] | None = Field(
+        default=None,
+        description="Resolution-independent normalized [0..1, 0..1] viewport coordinates for mouse events.",
+    )
+    world_pos: list[float] | None = Field(
+        default=None,
+        description="World coordinates [x, y, z] (3D) or [x, y] (2D) projected through the active main camera.",
     )
     from_pos: list[float] | None = Field(
         default=None,
         alias="from",
-        description="Drag start [x, y] coordinates for type='mouse_drag'.",
+        description="Drag start pixel [x, y] coordinates for type='mouse_drag'.",
+    )
+    from_norm: list[float] | None = Field(
+        default=None,
+        description="Drag start normalized [0..1, 0..1] coordinates for type='mouse_drag'.",
+    )
+    from_world: list[float] | None = Field(
+        default=None,
+        description="Drag start world [x, y, z] or [x, y] coordinates for type='mouse_drag'.",
     )
     to: list[float] | None = Field(
         default=None,
-        description="Drag end [x, y] coordinates for type='mouse_drag'.",
+        description="Drag end pixel [x, y] coordinates for type='mouse_drag'.",
+    )
+    to_norm: list[float] | None = Field(
+        default=None,
+        description="Drag end normalized [0..1, 0..1] coordinates for type='mouse_drag'.",
+    )
+    to_world: list[float] | None = Field(
+        default=None,
+        description="Drag end world [x, y, z] or [x, y] coordinates for type='mouse_drag'.",
     )
     delta: list[float] | None = Field(
         default=None,
@@ -157,17 +186,41 @@ class SequenceStep(BaseModel):
     )
     label: str | None = Field(
         default=None,
-        description="Contact-sheet tile label (for type='capture').",
+        description="Contact-sheet tile label (for type='capture', 'burst', or 'marker').",
+    )
+    frames: int | None = Field(
+        default=None,
+        ge=1,
+        le=16,
+        description="Number of burst frames to capture (for type='burst', alias 'count').",
+    )
+    count: int | None = Field(
+        default=None,
+        ge=1,
+        le=16,
+        description="Alias for 'frames' on type='burst'.",
+    )
+    every_ticks: int | None = Field(
+        default=None,
+        ge=1,
+        le=600,
+        description="Physics tick spacing between burst captures (for type='burst', alias 'interval_ticks').",
+    )
+    interval_ticks: int | None = Field(
+        default=None,
+        ge=1,
+        le=600,
+        description="Alias for 'every_ticks' on type='burst'.",
     )
     view_override: dict[str, Any] | None = Field(
         default=None,
-        description="Temporary view config dict for a single capture step (e.g. {'preset': 'front'}).",
+        description="Temporary view config dict for a single capture or burst step (e.g. {'preset': 'front'}).",
     )
     jpeg_quality: float | None = Field(
         default=None,
         ge=0.3,
         le=0.95,
-        description="JPEG quality 0.3..0.95 for type='capture'.",
+        description="JPEG quality 0.3..0.95 for type='capture' or 'burst'.",
     )
 
 
@@ -191,7 +244,47 @@ def _burst_grid_dimensions(count: int) -> tuple[int, int]:
         return 2, 2
     if count <= 6:
         return 3, 2
-    return 3, 3
+    if count <= 9:
+        return 3, 3
+    if count <= 12:
+        return 4, 3
+    return 4, 4
+
+
+def _normalize_multi_views(
+    views: list[str | dict[str, Any]],
+    base_override: dict[str, Any],
+) -> list[dict[str, Any]]:
+    if not views or len(views) > 4:
+        raise ValueError("'views' must contain between 1 and 4 entries")
+    normalized: list[dict[str, Any]] = []
+    for idx, entry in enumerate(views):
+        spec = dict(base_override)
+        if isinstance(entry, str):
+            name = entry.strip()
+            if name == "main":
+                spec["view_source"] = "main"
+                spec["label"] = "main"
+            elif name in _ORBIT_PRESET_SET:
+                spec["view_source"] = "detached_3d"
+                spec["camera_mode"] = "orbit_3d"
+                spec["preset"] = name
+                spec["label"] = name
+            else:
+                raise ValueError(
+                    f"Unsupported view preset {entry!r} at views[{idx}] "
+                    "(expected 'main', an orbit preset name, or a view_override dict)"
+                )
+        elif isinstance(entry, dict):
+            spec.update(entry)
+            if not spec.get("label"):
+                spec["label"] = str(
+                    spec.get("preset") or spec.get("view_source") or f"view_{idx + 1}"
+                )
+        else:
+            raise ValueError(f"views[{idx}] must be a preset name string or view_override dict")
+        normalized.append(spec)
+    return normalized
 
 
 def _format_process_logs(
@@ -199,10 +292,23 @@ def _format_process_logs(
     since_id: int,
     level: str,
     limit: int,
-) -> tuple[int, list[dict[str, Any]]]:
-    filtered = [
+    contains: str = "",
+) -> tuple[int, list[dict[str, Any]], dict[str, int]]:
+    needle = (contains or "").strip().lower()
+    matched_search = [
         entry
         for entry in raw_entries
+        if not needle or needle in str(entry.get("message", "")).lower()
+    ]
+    counts: dict[str, int] = {"info": 0, "warning": 0, "error": 0}
+    for entry in matched_search:
+        lvl = str(entry.get("level", "info")).lower()
+        if lvl in counts:
+            counts[lvl] += 1
+
+    filtered = [
+        entry
+        for entry in matched_search
         if level == "all" or str(entry.get("level", "")).lower() == level
     ]
     last_id = max((int(entry.get("id", 0)) for entry in raw_entries), default=since_id)
@@ -229,7 +335,7 @@ def _format_process_logs(
         }
         for entry in selected
     ]
-    return last_id, formatted
+    return last_id, formatted, counts
 
 
 def _serialize_session(manifest: SessionManifest) -> dict[str, Any]:
@@ -283,9 +389,9 @@ Recommended workflow:
 1. Connect or launch: call godot_list_sessions first to see if the user already started the game from the Godot Editor (F5). If a matching session exists, call godot_connect; otherwise call godot_launch with the project path (use headless=false for visual inspection or headless=true for fast logic/telemetry checks).
 2. Human oversight: call godot_open_viewer when the user wants to watch live, peek from another camera angle, or pause agent control.
 3. Discover controls and state: call godot_list_actions, godot_scene_tree, and godot_telemetry before injecting input.
-4. Observe efficiently: use godot_set_view for detached_3d (free_3d or orbit_3d with Godot -Z forward presets: front looks at the -Z face, back sits behind at +Z, side_right at +X, side_left at -X, top, three_quarter front-right, low_angle front-low; adjustable distance and fov), detached_2d (free_2d/follow_2d, zoom), or aspect_preset (landscape_md, portrait_md 9:16, square). Prefer godot_run_sequence with capture_interval_ticks, pause_after=true (to freeze the final tick for multi-angle inspection), and record_telemetry="on_capture" or "per_tick" (to capture synchronized agent_telemetry) rather than many single godot_look calls.
-5. Deterministic physics debugging: use godot_time_control (pause, step_ticks with capture_after=true, set_time_scale, resume) paired with godot_physics_query and godot_logs.
-6. Release held inputs: whenever you send godot_input with mode="press", always send a matching mode="release" afterward (or prefer timed mode="hold"/"tap" with default wait=true).
+4. Observe efficiently: use godot_set_view for detached_3d (free_3d or orbit_3d with Godot -Z forward presets: front looks at the -Z face, back sits behind at +Z, side_right at +X, side_left at -X, top, three_quarter front-right, low_angle front-low; adjustable distance, fov, and auto_frame=true to frame any target AABB), detached_2d (free_2d/follow_2d, zoom), or aspect_preset (landscape_md, portrait_md 9:16, square). Use godot_look(views=["front", "side_right", "top", "three_quarter"], view_override=...) to capture 2..4 angles on the same frozen tick as one contact sheet. Prefer godot_run_sequence with burst/marker steps, track_nodes, capture_interval_ticks, pause_after=true, and record_telemetry="on_capture" or "per_tick" rather than many single godot_look calls.
+5. Deterministic debugging and A/B resets: use godot_reload_scene to reset the current scene (or switch to a safe res://*.tscn) cleanly between runs without enabling godot_call_method; use godot_time_control (pause, step_ticks with capture_after=true, set_time_scale, resume) paired with godot_inspect_node (object_depth=0..2 and dotted/indexed paths like stats.hp or legs[0].phase), godot_physics_query, and godot_logs (with contains filter and level counts).
+6. Release held inputs and use resolution-safe mouse coordinates: prefer norm_pos ([0..1, 0..1]) or world_pos ([x, y, z] / [x, y]) for mouse input when viewing downscaled frames; whenever you send godot_input with mode="press", always send a matching mode="release" afterward (or prefer timed mode="hold"/"tap" with default wait=true).
 7. Respect human Soft Pause: if any mutating tool returns status="paused_by_user", do NOT retry mutating calls in a loop. Read-only inspection (godot_look, godot_telemetry, godot_scene_tree, godot_inspect_node, godot_physics_query, godot_logs) remains available; inform the user and wait until they click Resume in the Live Web Viewer.
 8. Security defaults: godot_call_method and warp_mouse are disabled by default (opt-in in Godot Project Settings / LiveMCP dock). Never attempt to bypass PERMISSION_DENIED errors.
 """
@@ -433,6 +539,44 @@ def create_mcp_server(
             return res
 
     @mcp.tool()
+    async def godot_reload_scene(
+        scene_path: Annotated[
+            str | None,
+            Field(
+                description=(
+                    "Optional safe res://*.tscn or res://*.scn path to switch scenes. "
+                    "Omit to reload the currently active scene."
+                )
+            ),
+        ] = None,
+        unpause: Annotated[
+            bool,
+            Field(description="If true (default), unpause SceneTree before reloading."),
+        ] = True,
+        wait_frames: Annotated[
+            int,
+            Field(ge=0, le=30, description="Process frames to wait after reload so the new scene is ready."),
+        ] = 2,
+    ) -> dict[str, Any]:
+        """Reload the active Godot scene (or switch to a safe res:// scene) and cancel held inputs for clean A/B tests."""
+        async with _track(
+            "godot_reload_scene",
+            {"scene_path": scene_path, "unpause": unpause},
+        ) as tracker:
+            blocked = pause_gate.check_mutating_allowed("godot_reload_scene")
+            if blocked is not None:
+                tracker.status = "paused_by_user"
+                return blocked
+
+            params: dict[str, Any] = {
+                "unpause": bool(unpause),
+                "wait_frames": max(0, min(30, int(wait_frames))),
+            }
+            if scene_path is not None and scene_path.strip():
+                params["scene_path"] = scene_path.strip()
+            return await session.rpc("scene.reload", params, timeout=10.0)
+
+    @mcp.tool()
     async def godot_open_viewer() -> dict[str, Any]:
         """Open the authenticated Live Web Viewer in a local browser window."""
         async with _track("godot_open_viewer"):
@@ -467,6 +611,14 @@ def create_mcp_server(
         distance: float | None = None,
         offset: list[float] | None = None,
         follow_target_yaw: bool | None = None,
+        auto_frame: Annotated[
+            bool | None,
+            Field(description="If true in detached_3d orbit_3d with target_path, automatically compute center offset and distance from the target's visual AABB."),
+        ] = None,
+        auto_frame_margin: Annotated[
+            float | None,
+            Field(ge=1.05, le=3.0, description="Framing margin multiplier when auto_frame=true (1.05..3.0, default 1.35)."),
+        ] = None,
         projection: Annotated[
             ProjectionMode | None,
             Field(description="3D camera projection: 'perspective' or 'orthogonal'."),
@@ -500,6 +652,8 @@ def create_mcp_server(
             "distance": distance,
             "offset": offset,
             "follow_target_yaw": follow_target_yaw,
+            "auto_frame": auto_frame,
+            "auto_frame_margin": auto_frame_margin,
             "projection": projection,
             "fov": fov,
             "ortho_size": ortho_size,
@@ -523,21 +677,105 @@ def create_mcp_server(
         height: int | None = None,
         jpeg_quality: float = 0.75,
         view_override: dict[str, Any] | None = None,
+        views: Annotated[
+            list[str | dict[str, Any]] | None,
+            Field(
+                description=(
+                    "Optional list of 1..4 views to capture on the same tick and stitch into one labeled contact sheet. "
+                    "Each entry can be a preset name ('front', 'back', 'side_right', 'side_left', 'top', 'three_quarter', 'low_angle', 'main') "
+                    "or a view_override dict (merged over shared view_override)."
+                )
+            ),
+        ] = None,
+        freeze_tick: Annotated[
+            bool,
+            Field(description="When capturing multiple views, briefly pause SceneTree so all angles share the exact same physics tick."),
+        ] = True,
     ) -> list[Any]:
-        """Capture a single viewport JPEG frame (with optional temporary view override)."""
+        """Capture a single viewport JPEG frame, or 2..4 views on the same tick stitched into a labeled contact sheet."""
         async with _track(
             "godot_look",
-            {"width": width, "height": height, "jpeg_quality": jpeg_quality},
+            {
+                "width": width,
+                "height": height,
+                "jpeg_quality": jpeg_quality,
+                "views": len(views) if views is not None else None,
+            },
         ):
-            params: dict[str, Any] = {
-                "jpeg_quality": max(0.3, min(0.95, float(jpeg_quality))),
-            }
+            clamped_quality = max(0.3, min(0.95, float(jpeg_quality)))
             override: dict[str, Any] = {}
             if isinstance(view_override, dict):
                 override.update(view_override)
             if width is not None and height is not None:
                 override["width"] = int(width)
                 override["height"] = int(height)
+
+            if views is not None:
+                normalized_views = _normalize_multi_views(views, override)
+                effective_freeze = bool(freeze_tick) and not pause_gate.paused
+                multi_res = await session.rpc(
+                    "view.capture_multi",
+                    {
+                        "views": normalized_views,
+                        "jpeg_quality": clamped_quality,
+                        "freeze_tick": effective_freeze,
+                    },
+                    timeout=20.0,
+                )
+                raw_frames = multi_res.get("frames")
+                frame_items = raw_frames if isinstance(raw_frames, list) else []
+                gav1_frames: list[Gav1Frame] = []
+                labels: list[str] = []
+                frame_meta_list: list[dict[str, Any]] = []
+                for idx, item in enumerate(frame_items):
+                    if not isinstance(item, dict):
+                        continue
+                    jpeg_b64 = item.get("jpeg_base64")
+                    if not isinstance(jpeg_b64, str) or not jpeg_b64:
+                        continue
+                    jpeg_bytes = base64.b64decode(jpeg_b64)
+                    label = str(item.get("label") or f"view_{idx + 1}")
+                    gav1_frames.append(
+                        Gav1Frame(
+                            frame_id=int(item.get("frame_id", idx + 1)),
+                            timestamp_ms=int(item.get("timestamp_ms", 0)),
+                            physics_tick=int(item.get("physics_tick", 0)),
+                            width=int(item.get("width", 0)),
+                            height=int(item.get("height", 0)),
+                            meta=item.get("meta") if isinstance(item.get("meta"), dict) else {},
+                            jpeg_bytes=jpeg_bytes,
+                        )
+                    )
+                    labels.append(label)
+                    frame_meta_list.append({k: v for k, v in item.items() if k != "jpeg_base64"})
+                if not gav1_frames:
+                    raise RuntimeError("Godot returned no frames for multi-view capture")
+                cols, rows = _burst_grid_dimensions(len(gav1_frames))
+                sheet_bytes = await asyncio.to_thread(
+                    stitch_contact_sheet,
+                    gav1_frames,
+                    labels,
+                    max_frames=4,
+                )
+                meta_payload: dict[str, Any] = {
+                    "view_count": len(frame_meta_list),
+                    "cols": cols,
+                    "rows": rows,
+                    "grid": f"{cols}x{rows}",
+                    "frozen_tick": bool(multi_res.get("frozen_tick", effective_freeze)),
+                    "frozen_physics_tick": multi_res.get("frozen_physics_tick"),
+                    "frames": frame_meta_list,
+                    "viewer_url": web_server.viewer_url,
+                    "paused": pause_gate.paused,
+                }
+                return [
+                    Image(data=sheet_bytes, format="jpeg").to_image_content(),
+                    TextContent(type="text", text=json.dumps(meta_payload)),
+                ]
+
+            params: dict[str, Any] = {
+                "jpeg_quality": clamped_quality,
+            }
             if override:
                 params["view_override"] = override
 
@@ -592,12 +830,26 @@ def create_mcp_server(
         duration_ticks: int | None = None,
         duration_ms: int | None = None,
         position: list[float] | None = None,
+        norm_pos: Annotated[
+            list[float] | None,
+            Field(description="Resolution-independent normalized [0..1, 0..1] viewport coordinates for mouse events."),
+        ] = None,
+        world_pos: Annotated[
+            list[float] | None,
+            Field(description="World coordinates [x, y, z] (3D) or [x, y] (2D) projected through the active main viewport camera."),
+        ] = None,
+        from_pos: list[float] | None = None,
+        to: list[float] | None = None,
+        from_norm: list[float] | None = None,
+        to_norm: list[float] | None = None,
+        from_world: list[float] | None = None,
+        to_world: list[float] | None = None,
         button: str | int | None = None,
         delta: list[float] | None = None,
         warp_mouse: bool | None = None,
         wait: bool = True,
     ) -> dict[str, Any]:
-        """Inject tick-accurate action, key, or 3-tier mouse input into Godot."""
+        """Inject tick-accurate action, key, or 3-tier mouse input into Godot (supports pixel, norm_pos, or world_pos)."""
         async with _track(
             "godot_input",
             {"kind": kind, "action": action, "key": key, "mode": mode},
@@ -615,6 +867,14 @@ def create_mcp_server(
                 "duration_ticks": duration_ticks,
                 "duration_ms": duration_ms,
                 "position": position,
+                "norm_pos": norm_pos,
+                "world_pos": world_pos,
+                "from": from_pos,
+                "to": to,
+                "from_norm": from_norm,
+                "to_norm": to_norm,
+                "from_world": from_world,
+                "to_world": to_world,
                 "button": button,
                 "delta": delta,
                 "warp_mouse": warp_mouse,
@@ -636,7 +896,7 @@ def create_mcp_server(
             Field(
                 description=(
                     "Ordered sequence steps (max 256). Each step sets 'type' (or alias 'kind'): "
-                    "action/key/mouse_*/capture/wait, scheduled by 'at_tick' or cumulative 'delay_ms' "
+                    "action/key/mouse_*/capture/burst/marker/wait, scheduled by 'at_tick' or cumulative 'delay_ms' "
                     "(or 'duration_ticks'/'duration_ms' on wait steps)."
                 )
             ),
@@ -651,7 +911,7 @@ def create_mcp_server(
         ] = 0,
         max_captures: Annotated[
             int,
-            Field(ge=0, le=9, description="Maximum number of frames stitched into the contact sheet (0..9)."),
+            Field(ge=0, le=16, description="Maximum number of frames stitched into the contact sheet (0..16, default 9)."),
         ] = 9,
         pause_after: Annotated[
             bool,
@@ -661,6 +921,15 @@ def create_mcp_server(
             TelemetryRecordMode,
             Field(description="Synchronized agent_telemetry recording mode: 'none', 'on_capture', or 'per_tick'."),
         ] = "none",
+        track_nodes: Annotated[
+            list[str] | dict[str, list[str]] | None,
+            Field(
+                description=(
+                    "Optional node paths (list of paths or map of node_path -> property expressions) sampled automatically "
+                    "into telemetry['tracked_nodes'] on every capture/tick without needing custom game telemetry hooks."
+                )
+            ),
+        ] = None,
         telemetry_interval_ticks: Annotated[
             int,
             Field(ge=1, le=600, description="Physics tick stride when record_telemetry='per_tick'."),
@@ -674,7 +943,7 @@ def create_mcp_server(
             Field(description="Include engine Performance monitors in recorded sequence telemetry."),
         ] = False,
     ) -> list[Any]:
-        """Run an ordered input sequence with optional inline captures, pause_after freeze, and synchronized agent_telemetry."""
+        """Run an ordered input sequence with inline capture/burst/marker steps, pause_after freeze, track_nodes, and synchronized telemetry."""
         async with _track(
             "godot_run_sequence",
             {
@@ -695,7 +964,7 @@ def create_mcp_server(
                 else dict(step)
                 for step in steps
             ]
-            clamped_max = max(0, min(9, int(max_captures)))
+            clamped_max = max(0, min(16, int(max_captures)))
             params: dict[str, Any] = {
                 "steps": serialized_steps,
                 "capture_interval_ticks": max(0, int(capture_interval_ticks)),
@@ -707,6 +976,8 @@ def create_mcp_server(
                 "max_telemetry_samples": max(1, min(600, int(max_telemetry_samples))),
                 "include_performance": bool(include_performance),
             }
+            if track_nodes is not None:
+                params["track_nodes"] = track_nodes
             result = await session.rpc("input.run_sequence", params, timeout=30.0)
 
             raw_frames = result.get("frames")
@@ -759,7 +1030,13 @@ def create_mcp_server(
             if not gav1_frames:
                 return [TextContent(type="text", text=json.dumps(summary))]
 
-            sheet_bytes = await asyncio.to_thread(stitch_contact_sheet, gav1_frames, labels)
+            sheet_bytes = await asyncio.to_thread(
+                stitch_contact_sheet,
+                gav1_frames,
+                labels,
+                max_frames=max(1, clamped_max),
+                max_sheet_width=1920 if len(gav1_frames) > 9 else None,
+            )
             return [
                 Image(data=sheet_bytes, format="jpeg").to_image_content(),
                 TextContent(type="text", text=json.dumps(summary)),
@@ -849,13 +1126,32 @@ def create_mcp_server(
     @mcp.tool()
     async def godot_inspect_node(
         node_path: str,
-        properties: list[str] | None = None,
+        properties: Annotated[
+            list[str] | None,
+            Field(
+                description=(
+                    "Optional property names or read-only dotted/indexed path expressions "
+                    "(e.g. 'stats.hp', 'legs[0].phase', 'global_position.x')."
+                )
+            ),
+        ] = None,
+        object_depth: Annotated[
+            int,
+            Field(
+                ge=0,
+                le=2,
+                description="Expansion depth (0..2, default 0) for nested Resource/RefCounted objects with circular reference protection.",
+            ),
+        ] = 0,
     ) -> dict[str, Any]:
-        """Inspect properties of a live node using Variant-safe JSON serialization."""
-        params: dict[str, Any] = {"node_path": node_path}
+        """Inspect properties of a live node (supports object_depth 0..2 and dotted/indexed path expressions)."""
+        params: dict[str, Any] = {
+            "node_path": node_path,
+            "object_depth": max(0, min(2, int(object_depth))),
+        }
         if properties is not None:
             params["properties"] = properties
-        async with _track("godot_inspect_node", {"node_path": node_path}):
+        async with _track("godot_inspect_node", {"node_path": node_path, "object_depth": object_depth}):
             return await session.rpc("telemetry.inspect_node", params, timeout=5.0)
 
     @mcp.tool()
@@ -943,9 +1239,16 @@ def create_mcp_server(
             Field(description="Log level filter: 'all', 'info', 'warning', or 'error'."),
         ] = "all",
         limit: int = 100,
+        contains: Annotated[
+            str,
+            Field(description="Optional case-insensitive substring filter applied to log messages/file/function."),
+        ] = "",
     ) -> dict[str, Any]:
-        """Fetch structured Godot 4.5+ Logger entries with 4.4 stdout/stderr fallback."""
-        async with _track("godot_logs", {"since_id": since_id, "level": level, "limit": limit}):
+        """Fetch structured Godot 4.5+ Logger entries with level counts, substring filter, and 4.4 stdout/stderr fallback."""
+        async with _track(
+            "godot_logs",
+            {"since_id": since_id, "level": level, "limit": limit, "contains": contains},
+        ):
             normalized_since_id = max(0, int(since_id))
             normalized_level = (level or "all").strip().lower()
             if normalized_level not in ("all", "info", "warning", "error"):
@@ -953,6 +1256,7 @@ def create_mcp_server(
                     f"Invalid log level {level!r} (expected 'all', 'info', 'warning', or 'error')"
                 )
             clamped_limit = max(1, min(500, int(limit)))
+            normalized_contains = (contains or "").strip()
 
             if session.is_connected:
                 result = await session.rpc(
@@ -961,41 +1265,53 @@ def create_mcp_server(
                         "since_id": normalized_since_id,
                         "level": normalized_level,
                         "limit": clamped_limit,
+                        "contains": normalized_contains,
                     },
                     timeout=5.0,
                 )
                 if bool(result.get("engine_logger", False)):
+                    counts_raw = result.get("counts")
+                    counts = (
+                        dict(counts_raw)
+                        if isinstance(counts_raw, dict)
+                        else {"info": 0, "warning": 0, "error": 0}
+                    )
                     return {
                         "engine_logger": True,
                         "last_id": int(result.get("last_id", normalized_since_id)),
                         "entries": list(result.get("entries", [])),
+                        "counts": counts,
                         "source": "engine_logger",
                     }
                 proc_raw = session.get_process_logs(since_id=normalized_since_id)
-                proc_last_id, proc_entries = _format_process_logs(
+                proc_last_id, proc_entries, proc_counts = _format_process_logs(
                     proc_raw,
                     since_id=normalized_since_id,
                     level=normalized_level,
                     limit=clamped_limit,
+                    contains=normalized_contains,
                 )
                 return {
                     "engine_logger": False,
                     "last_id": max(int(result.get("last_id", 0)), proc_last_id),
                     "entries": proc_entries,
+                    "counts": proc_counts,
                     "source": "process_logs",
                 }
 
             proc_raw = session.get_process_logs(since_id=normalized_since_id)
-            proc_last_id, proc_entries = _format_process_logs(
+            proc_last_id, proc_entries, proc_counts = _format_process_logs(
                 proc_raw,
                 since_id=normalized_since_id,
                 level=normalized_level,
                 limit=clamped_limit,
+                contains=normalized_contains,
             )
             return {
                 "engine_logger": False,
                 "last_id": proc_last_id,
                 "entries": proc_entries,
+                "counts": proc_counts,
                 "source": "process_logs",
             }
 

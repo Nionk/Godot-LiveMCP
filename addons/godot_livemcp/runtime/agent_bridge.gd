@@ -27,6 +27,8 @@ var _manifest_status: String = "listening"
 var _manifest_dirty: bool = false
 var _cleaned_up: bool = false
 var _client_generation: int = 0
+var _pending_scene_reload: Dictionary = {}
+var _pending_multi_capture: Dictionary = {}
 
 
 func _ready() -> void:
@@ -42,9 +44,11 @@ func _ready() -> void:
 	_ws_server.register_handler("ping", _handle_ping)
 	_ws_server.register_handler("stream.set_enabled", _handle_stream_set_enabled)
 	_ws_server.register_handler("view.capture_once", _handle_view_capture_once)
+	_ws_server.register_handler("view.capture_multi", _handle_view_capture_multi)
 	_ws_server.register_handler("view.set_config", _handle_view_set_config)
 	_ws_server.register_handler("view.set_peek", _handle_view_set_peek)
 	_ws_server.register_handler("view.clear_peek", _handle_view_clear_peek)
+	_ws_server.register_handler("scene.reload", _handle_scene_reload)
 	_ws_server.register_handler("input.list_actions", _handle_input_list_actions)
 	_ws_server.register_handler("input.send", _handle_input_send)
 	_ws_server.register_handler("input.run_sequence", _handle_input_run_sequence)
@@ -106,6 +110,7 @@ func _process(_delta: float) -> void:
 		_view_rig.poll()
 	if _log_capture != null and _ws_server != null and _ws_server.has_active_client() and _ws_server.can_send_frame():
 		_flush_pending_logs()
+	_poll_pending_scene_reload()
 	_flush_manifest_if_dirty()
 
 
@@ -273,6 +278,298 @@ func _handle_view_capture_once(req_id: Variant, params: Dictionary) -> void:
 		view_override,
 		quality
 	)
+
+
+func _handle_view_capture_multi(req_id: Variant, params: Dictionary) -> void:
+	if _ws_server == null or _view_rig == null:
+		return
+	if ViewRig.is_headless():
+		_ws_server.send_error(
+			req_id,
+			ViewRig.ERR_HEADLESS_RENDERING,
+			"HEADLESS_RENDERING_UNAVAILABLE: Viewport capture is unavailable in headless mode",
+			{"code": "HEADLESS_RENDERING_UNAVAILABLE"}
+		)
+		return
+	if not _pending_multi_capture.is_empty():
+		_ws_server.send_error(
+			req_id,
+			ViewRig.ERR_CAPTURE_FAILED,
+			"CAPTURE_FAILED: A multi-view capture is already in progress",
+			{"code": "CAPTURE_FAILED"}
+		)
+		return
+
+	var raw_views: Variant = params.get("views", null)
+	if not (raw_views is Array):
+		_ws_server.send_error(
+			req_id,
+			ViewRig.ERR_INVALID_VIEW_CONFIG,
+			"INVALID_VIEW_CONFIG: 'views' must be a non-empty array of 1..4 view objects",
+			{"code": "INVALID_VIEW_CONFIG"}
+		)
+		return
+	var view_arr: Array = raw_views as Array
+	if view_arr.is_empty() or view_arr.size() > 4:
+		_ws_server.send_error(
+			req_id,
+			ViewRig.ERR_INVALID_VIEW_CONFIG,
+			"INVALID_VIEW_CONFIG: 'views' must contain between 1 and 4 view entries",
+			{"code": "INVALID_VIEW_CONFIG"}
+		)
+		return
+
+	var specs: Array[Dictionary] = []
+	for idx: int in range(view_arr.size()):
+		var item: Variant = view_arr[idx]
+		if not (item is Dictionary):
+			_ws_server.send_error(
+				req_id,
+				ViewRig.ERR_INVALID_VIEW_CONFIG,
+				"INVALID_VIEW_CONFIG: views[%d] must be an object" % idx,
+				{"code": "INVALID_VIEW_CONFIG"}
+			)
+			return
+		var view_dict: Dictionary = (item as Dictionary).duplicate(true)
+		var label: String = str(view_dict.get("label", "")).strip_edges()
+		view_dict.erase("label")
+		if label.is_empty():
+			var preset_val: Variant = view_dict.get("preset", null)
+			if preset_val is String and not (preset_val as String).is_empty():
+				label = preset_val as String
+			else:
+				label = str(view_dict.get("view_source", "view_%d" % (idx + 1)))
+		specs.append({"label": label, "override": view_dict})
+
+	var quality: float = float(ProjectSettings.get_setting("godot_livemcp/capture/default_jpeg_quality", ViewRig.DEFAULT_JPEG_QUALITY))
+	var raw_quality: Variant = params.get("jpeg_quality", null)
+	if raw_quality is float or raw_quality is int:
+		quality = clampf(float(raw_quality), ViewRig.MIN_JPEG_QUALITY, ViewRig.MAX_JPEG_QUALITY)
+
+	var freeze_tick: bool = true
+	var raw_freeze: Variant = params.get("freeze_tick", true)
+	if raw_freeze is bool:
+		freeze_tick = raw_freeze as bool
+
+	var tree: SceneTree = get_tree()
+	var was_paused: bool = tree != null and tree.paused
+	var applied_freeze: bool = false
+	if freeze_tick and tree != null and not was_paused:
+		tree.paused = true
+		applied_freeze = true
+	var frozen_tick_num: int = Engine.get_physics_frames()
+
+	_pending_multi_capture = {
+		"req_id": req_id,
+		"generation": _client_generation,
+		"specs": specs,
+		"index": 0,
+		"frames": [],
+		"quality": quality,
+		"freeze_tick": freeze_tick,
+		"frozen_physics_tick": frozen_tick_num,
+		"was_paused": was_paused,
+		"applied_freeze": applied_freeze,
+	}
+	_capture_next_multi_view()
+
+
+func _capture_next_multi_view() -> void:
+	if _pending_multi_capture.is_empty():
+		return
+	var state: Dictionary = _pending_multi_capture
+	var specs: Array[Dictionary] = state["specs"] as Array[Dictionary]
+	var idx: int = int(state["index"])
+	var req_gen: int = int(state["generation"])
+	if idx >= specs.size():
+		_finish_multi_capture(true, {})
+		return
+
+	var spec: Dictionary = specs[idx]
+	var label: String = str(spec["label"])
+	var override_dict: Dictionary = spec["override"] as Dictionary
+	var quality: float = float(state["quality"])
+
+	_view_rig.capture_agent_frame(
+		func(ok: bool, payload: Dictionary) -> void:
+			if _pending_multi_capture.is_empty() or int(_pending_multi_capture.get("generation", -1)) != req_gen:
+				return
+			if not ok:
+				_finish_multi_capture(false, payload)
+				return
+			var frame_copy: Dictionary = payload.duplicate(true)
+			frame_copy["label"] = label
+			if bool(_pending_multi_capture.get("freeze_tick", false)):
+				frame_copy["physics_tick"] = int(_pending_multi_capture.get("frozen_physics_tick", frame_copy.get("physics_tick", 0)))
+			var frames_arr: Array = _pending_multi_capture["frames"] as Array
+			frames_arr.append(frame_copy)
+			_pending_multi_capture["index"] = idx + 1
+			_capture_next_multi_view(),
+		override_dict,
+		quality
+	)
+
+
+func _finish_multi_capture(ok: bool, error_payload: Dictionary) -> void:
+	if _pending_multi_capture.is_empty():
+		return
+	var state: Dictionary = _pending_multi_capture
+	_pending_multi_capture = {}
+
+	if bool(state.get("applied_freeze", false)):
+		var tree: SceneTree = get_tree()
+		if tree != null:
+			tree.paused = bool(state.get("was_paused", false))
+
+	var req_gen: int = int(state.get("generation", -1))
+	if _ws_server == null or req_gen != _client_generation or not _ws_server.has_active_client():
+		return
+
+	var req_id: Variant = state["req_id"]
+	if ok:
+		var frames: Array = state["frames"] as Array
+		_ws_server.send_result(req_id, {
+			"frames": frames,
+			"view_count": frames.size(),
+			"frozen_tick": bool(state.get("freeze_tick", true)),
+			"frozen_physics_tick": int(state.get("frozen_physics_tick", 0)),
+		})
+	else:
+		var code: int = int(error_payload.get("code", ViewRig.ERR_CAPTURE_FAILED))
+		var message: String = str(error_payload.get("message", "CAPTURE_FAILED"))
+		var data: Variant = error_payload.get("data", null)
+		_ws_server.send_error(req_id, code, message, data)
+
+
+func _cancel_pending_multi_capture() -> void:
+	if _pending_multi_capture.is_empty():
+		return
+	var state: Dictionary = _pending_multi_capture
+	_pending_multi_capture = {}
+	if bool(state.get("applied_freeze", false)):
+		var tree: SceneTree = get_tree()
+		if tree != null:
+			tree.paused = bool(state.get("was_paused", false))
+
+
+func _handle_scene_reload(req_id: Variant, params: Dictionary) -> void:
+	if _ws_server == null:
+		return
+	var tree: SceneTree = get_tree()
+	if tree == null:
+		_ws_server.send_error(req_id, WsServer.ERR_INVALID_PARAMS, "INVALID_PARAMS: SceneTree is unavailable", {"code": "INVALID_PARAMS"})
+		return
+	if not _pending_scene_reload.is_empty():
+		_ws_server.send_error(req_id, TimeController.ERR_TIME_BUSY, "SCENE_BUSY: A scene reload is already in progress", {"code": "SCENE_BUSY"})
+		return
+
+	var scene_path: String = ""
+	var raw_scene: Variant = params.get("scene_path", null)
+	if raw_scene != null:
+		if not (raw_scene is String):
+			_ws_server.send_error(req_id, WsServer.ERR_INVALID_PARAMS, "INVALID_SCENE_PATH: 'scene_path' must be a string", {"code": "INVALID_SCENE_PATH"})
+			return
+		scene_path = (raw_scene as String).strip_edges()
+		if not scene_path.is_empty():
+			if not scene_path.begins_with("res://") or scene_path.contains("..") or (not scene_path.ends_with(".tscn") and not scene_path.ends_with(".scn")):
+				_ws_server.send_error(
+					req_id,
+					WsServer.ERR_INVALID_PARAMS,
+					"INVALID_SCENE_PATH: 'scene_path' must be a safe res://*.tscn or res://*.scn path",
+					{"code": "INVALID_SCENE_PATH"}
+				)
+				return
+			if not ResourceLoader.exists(scene_path):
+				_ws_server.send_error(
+					req_id,
+					Telemetry.ERR_NODE_NOT_FOUND,
+					"SCENE_NOT_FOUND: Scene '%s' does not exist" % scene_path,
+					{"code": "SCENE_NOT_FOUND"}
+				)
+				return
+
+	var unpause: bool = true
+	var raw_unpause: Variant = params.get("unpause", true)
+	if raw_unpause is bool:
+		unpause = raw_unpause as bool
+
+	var wait_frames: int = 2
+	var raw_wait: Variant = params.get("wait_frames", 2)
+	if raw_wait is int or raw_wait is float:
+		wait_frames = clampi(int(raw_wait), 0, 30)
+
+	var released: Array[String] = []
+	if _input_driver != null:
+		released = _input_driver.cancel_all(false)
+	if _time_controller != null:
+		_time_controller.on_client_disconnected()
+	if unpause:
+		tree.paused = false
+
+	var err: Error = OK
+	if scene_path.is_empty():
+		err = tree.reload_current_scene()
+	else:
+		err = tree.change_scene_to_file(scene_path)
+
+	if err != OK:
+		_ws_server.send_error(
+			req_id,
+			WsServer.ERR_INVALID_PARAMS,
+			"SCENE_RELOAD_FAILED: %s" % error_string(err),
+			{"code": "SCENE_RELOAD_FAILED"}
+		)
+		return
+
+	_pending_scene_reload = {
+		"req_id": req_id,
+		"generation": _client_generation,
+		"wait_frames": maxi(1, wait_frames),
+		"frames_seen": 0,
+		"started_ms": Time.get_ticks_msec(),
+		"released_inputs": released,
+	}
+
+
+func _poll_pending_scene_reload() -> void:
+	if _pending_scene_reload.is_empty():
+		return
+	var req_gen: int = int(_pending_scene_reload.get("generation", -1))
+	if _ws_server == null or req_gen != _client_generation or not _ws_server.has_active_client():
+		_pending_scene_reload = {}
+		return
+
+	_pending_scene_reload["frames_seen"] = int(_pending_scene_reload["frames_seen"]) + 1
+	var tree: SceneTree = get_tree()
+	var current: Node = tree.current_scene if tree != null else null
+	var waited: int = int(_pending_scene_reload["frames_seen"])
+	var target: int = int(_pending_scene_reload["wait_frames"])
+	var elapsed: int = Time.get_ticks_msec() - int(_pending_scene_reload["started_ms"])
+
+	if current != null and waited >= target:
+		var req_id: Variant = _pending_scene_reload["req_id"]
+		var released: Array = _pending_scene_reload.get("released_inputs", []) as Array
+		_pending_scene_reload = {}
+		_ws_server.send_result(req_id, {
+			"ok": true,
+			"reloaded": true,
+			"scene_path": current.scene_file_path,
+			"scene_name": String(current.name),
+			"paused": tree != null and tree.paused,
+			"physics_tick": Engine.get_physics_frames(),
+			"released_inputs": released,
+		})
+		return
+
+	if elapsed >= 5000:
+		var fail_id: Variant = _pending_scene_reload["req_id"]
+		_pending_scene_reload = {}
+		_ws_server.send_error(
+			fail_id,
+			WsServer.ERR_INVALID_PARAMS,
+			"SCENE_RELOAD_TIMEOUT: Timed out waiting for reloaded scene to become ready",
+			{"code": "SCENE_RELOAD_TIMEOUT"}
+		)
 
 
 func _handle_view_set_config(req_id: Variant, params: Dictionary) -> void:
@@ -490,6 +787,8 @@ func _on_client_authenticated(client_name: String, viewer_url: Variant) -> void:
 
 func _on_client_disconnected() -> void:
 	_client_generation += 1
+	_pending_scene_reload = {}
+	_cancel_pending_multi_capture()
 	if _input_driver != null:
 		_input_driver.cancel_all(true)
 	if _time_controller != null:
@@ -518,6 +817,8 @@ func _cleanup() -> void:
 		return
 	_cleaned_up = true
 	_active = false
+	_pending_scene_reload = {}
+	_cancel_pending_multi_capture()
 	if _log_capture != null:
 		_log_capture.shutdown()
 		_log_capture = null

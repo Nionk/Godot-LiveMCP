@@ -76,6 +76,13 @@ func get_logs(params: Dictionary) -> Dictionary:
 	elif raw_limit != null:
 		return _err_result("INVALID_PARAMS: 'limit' must be an integer")
 
+	var contains_text: String = ""
+	var raw_contains: Variant = params.get("contains", "")
+	if raw_contains is String:
+		contains_text = (raw_contains as String).strip_edges()
+	elif raw_contains != null:
+		return _err_result("INVALID_PARAMS: 'contains' must be a string")
+
 	if not _engine_logger_active or _logger == null:
 		return {
 			"ok": true,
@@ -83,16 +90,18 @@ func get_logs(params: Dictionary) -> Dictionary:
 				"engine_logger": false,
 				"last_id": 0,
 				"entries": [],
+				"counts": {"info": 0, "warning": 0, "error": 0},
 			},
 		}
 
-	var snapshot: Dictionary = _logger.call("get_entries", since_id, level, limit) as Dictionary
+	var snapshot: Dictionary = _logger.call("get_entries", since_id, level, limit, contains_text) as Dictionary
 	return {
 		"ok": true,
 		"result": {
 			"engine_logger": true,
 			"last_id": int(snapshot.get("last_id", since_id)),
 			"entries": snapshot.get("entries", []),
+			"counts": snapshot.get("counts", {"info": 0, "warning": 0, "error": 0}),
 		},
 	}
 
@@ -257,13 +266,24 @@ static func _build_dynamic_logger_source(has_script_backtrace: bool) -> String:
 		"\t_pending.append(entry)",
 		"\t_mutex.unlock()",
 		"",
-		"func get_entries(since_id: int, level: String, limit: int) -> Dictionary:",
+		"func get_entries(since_id: int, level: String, limit: int, contains_text: String = \"\") -> Dictionary:",
 		"\t_mutex.lock()",
+		"\tvar needle: String = contains_text.strip_edges().to_lower()",
+		"\tvar counts: Dictionary = {\"info\": 0, \"warning\": 0, \"error\": 0}",
 		"\tvar matches: Array[Dictionary] = []",
 		"\tfor item: Dictionary in _entries:",
 		"\t\tif int(item[\"id\"]) <= since_id:",
 		"\t\t\tcontinue",
-		"\t\tif level != \"all\" and str(item[\"level\"]) != level:",
+		"\t\tif not needle.is_empty():",
+		"\t\t\tvar msg_match: bool = str(item[\"message\"]).to_lower().contains(needle)",
+		"\t\t\tvar file_match: bool = str(item[\"file\"]).to_lower().contains(needle)",
+		"\t\t\tvar fn_match: bool = str(item[\"function\"]).to_lower().contains(needle)",
+		"\t\t\tif not msg_match and not file_match and not fn_match:",
+		"\t\t\t\tcontinue",
+		"\t\tvar item_level: String = str(item[\"level\"])",
+		"\t\tif counts.has(item_level):",
+		"\t\t\tcounts[item_level] = int(counts[item_level]) + 1",
+		"\t\tif level != \"all\" and item_level != level:",
 		"\t\t\tcontinue",
 		"\t\tmatches.append(item)",
 		"\tvar out: Array[Dictionary] = []",
@@ -281,7 +301,7 @@ static func _build_dynamic_logger_source(has_script_backtrace: bool) -> String:
 		"\t\tfor item: Dictionary in matches:",
 		"\t\t\tout.append(item.duplicate())",
 		"\t_mutex.unlock()",
-		"\treturn {\"last_id\": page_last_id, \"entries\": out}",
+		"\treturn {\"last_id\": page_last_id, \"entries\": out, \"counts\": counts}",
 		"",
 		"func drain_pending(max_count: int) -> Array[Dictionary]:",
 		"\t_mutex.lock()",

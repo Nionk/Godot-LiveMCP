@@ -10,7 +10,7 @@ AI MCP Client (Antigravity / Claude Code / Cursor / Windsurf)
     | MCP (stdio or streamable-http)
     v
 Python Companion Server (`godot-livemcp` via `uvx`)
-    |-- MCPServer (18 tools, zero stdout pollution in stdio mode)
+    |-- MCPServer (19 tools, zero stdout pollution in stdio mode)
     |-- FrameRingBuffer + Pillow contact-sheet / WebP / GIF exporter (no ffmpeg)
     |-- PauseGate (human Soft Pause / Take-Over independent from Camera Peek)
     |-- Embedded Live Web Viewer (`aiohttp` on 127.0.0.1:8765, ephemeral fallback)
@@ -69,9 +69,9 @@ The MCP server automatically sends built-in `instructions` during `initialize` s
 - **F5 editor attach (`godot_list_sessions` + `godot_connect`)**: press **F5** in the Godot Editor, then ask your assistant to call `godot_list_sessions` and `godot_connect`. Auth tokens are never returned in MCP tool outputs.
 - **Open the Live Web Viewer (`godot_open_viewer`)**: opens the authenticated localhost viewer (`http://127.0.0.1:8765/?token=...`) in a Chromium app window (or default browser), or click **Open Web Viewer** in the **LiveMCP** editor dock.
 
-## MCP Tools (18 Total)
+## MCP Tools (19 Total)
 
-### Session and Viewer (5)
+### Session, Scene, and Viewer (6)
 
 | Tool | Purpose |
 | --- | --- |
@@ -79,14 +79,15 @@ The MCP server automatically sends built-in `instructions` during `initialize` s
 | `godot_list_sessions` | List live local Godot LiveMCP session manifests (with dead PIDs pruned and auth tokens stripped). |
 | `godot_connect` | Attach to a running session (such as an editor F5 run) by `project_path`, `pid`, or `port` with optional `force_takeover`. |
 | `godot_stop` | Disconnect from an F5 session or stop a managed launched Godot instance (`force_kill` option). |
+| `godot_reload_scene` | Reload the current scene (or switch to a safe `res://*.tscn` / `.scn` scene) and cancel held inputs for repeatable A/B tests. Blocked while paused by the user. |
 | `godot_open_viewer` | Open the authenticated Live Web Viewer in a local browser window. |
 
 ### Vision and Camera Rig (3)
 
 | Tool | Purpose |
 | --- | --- |
-| `godot_set_view` | Configure `view_source` (`main`, `detached_3d`, `detached_2d`), `camera_mode`, orbit `preset` (Godot `-Z` forward: `front` faces `-Z`, `back` sits behind at `+Z`), pose, projection (`perspective`/`orthogonal`), FOV/ortho size, zoom, and aspect preset (`landscape_sd`, `landscape_md`, `landscape_hd`, `portrait_md`, `portrait_hd`, `square`). |
-| `godot_look` | Capture a single JPEG frame (optional `width`, `height`, `jpeg_quality`, `view_override`) and return `ImageContent` plus metadata JSON. |
+| `godot_set_view` | Configure `view_source` (`main`, `detached_3d`, `detached_2d`), `camera_mode`, orbit `preset` (Godot `-Z` forward: `front` faces `-Z`, `back` sits behind at `+Z`), pose, `auto_frame` + `auto_frame_margin` (automatic AABB framing for `detached_3d`), projection (`perspective`/`orthogonal`), FOV/ortho size, zoom, and aspect preset (`landscape_sd`, `landscape_md`, `landscape_hd`, `portrait_md`, `portrait_hd`, `square`). |
+| `godot_look` | Capture a single JPEG frame, or `1..4` `views` on the same frozen tick (`freeze_tick=true`) stitched into one labeled contact sheet, returning `ImageContent` plus metadata JSON. |
 | `godot_capture_burst` | Capture `2..9` frames spaced by `interval_ms` and return a labeled Pillow-stitched JPEG contact sheet plus metadata. |
 
 ### Input and Time Control (4)
@@ -94,8 +95,8 @@ The MCP server automatically sends built-in `instructions` during `initialize` s
 | Tool | Purpose |
 | --- | --- |
 | `godot_list_actions` | List project `game_actions` separately from built-in `ui_*` actions. |
-| `godot_input` | Inject tick-accurate `action`, `key`, `mouse_move`, `mouse_button`, `mouse_click`, `mouse_drag`, or `mouse_wheel` events with `press`, `release`, `tap`, `hold`, or `double_tap` modes. Blocked while paused by the user. |
-| `godot_run_sequence` | Execute an ordered multi-step input sequence with typed step schema (`type` or alias `kind`), optional inline tick- or time-aligned captures (up to `9`), `pause_after` freeze on the final tick, and synchronized `record_telemetry` (`none`, `on_capture`, `per_tick`), returning a labeled contact sheet and timeline. Blocked while paused by the user. |
+| `godot_input` | Inject tick-accurate `action`, `key`, `mouse_move`, `mouse_button`, `mouse_click`, `mouse_drag`, or `mouse_wheel` events with `press`, `release`, `tap`, `hold`, or `double_tap` modes and pixel, normalized (`norm_pos`), or projected world (`world_pos`) mouse coordinates. Blocked while paused by the user. |
+| `godot_run_sequence` | Execute an ordered multi-step input sequence with typed step schema (`type` or alias `kind`, including `capture`, `burst`, `marker`, `wait`), up to `16` contact-sheet captures (auto-capped sheet width), `pause_after` freeze on the final tick, `track_nodes`, and synchronized `record_telemetry` (`none`, `on_capture`, `per_tick`). Blocked while paused by the user. |
 | `godot_time_control` | Run `pause`, `resume`, `set_time_scale` (`0.05..10.0`), or deterministic `step_ticks` (`1..600`, optional `capture_after`). Blocked while paused by the user. |
 
 ### Telemetry, SceneTree, Physics, and Logs (6)
@@ -103,11 +104,11 @@ The MCP server automatically sends built-in `instructions` during `initialize` s
 | Tool | Purpose |
 | --- | --- |
 | `godot_scene_tree` | Return a bounded, filterable SceneTree snapshot (`root_path`, `max_depth`, `class_filter`, `group_filter`, `max_nodes`). |
-| `godot_inspect_node` | Inspect a live node's properties using Variant-safe JSON serialization (optional property allowlist). |
+| `godot_inspect_node` | Inspect a live node's properties using Variant-safe JSON serialization, optional `object_depth` (`0..2` with circular-ref guard for `Resource`/`RefCounted`), and read-only dotted/indexed paths (`stats.hp`, `legs[0].phase`). |
 | `godot_telemetry` | Collect `Performance` monitors, custom monitors, registered `GodotLiveMCP.register_telemetry` callbacks, and `"agent_telemetry"` group providers (optionally aligned at physics tick end). |
 | `godot_physics_query` | Run a 3D (`raycast`/`sphere`) or 2D (`raycast`/`circle`) physics query on the next physics tick with mask, exclusion paths, area/body toggles, and bounded results. |
 | `godot_call_method` | Invoke a method on a live node with Variant argument coercion. Requires `godot_livemcp/security/allow_call_method = true` and unpaused agent state. |
-| `godot_logs` | Read structured Godot 4.5+ `Logger` entries (`since_id`, `level`, `limit`) with automatic fallback to captured process stdout/stderr on Godot 4.4. |
+| `godot_logs` | Read structured Godot 4.5+ `Logger` entries (`since_id`, `level`, `contains`, `limit`) with per-level `counts` (`info`, `warning`, `error`) and automatic fallback to captured process stdout/stderr on Godot 4.4. |
 
 ## Live Web Viewer
 

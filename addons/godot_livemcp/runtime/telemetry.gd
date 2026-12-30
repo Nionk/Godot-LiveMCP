@@ -9,6 +9,10 @@ const ERR_INVALID_TELEMETRY_PARAMS: int = -32052
 const ERR_PHYSICS_UNAVAILABLE: int = -32053
 
 const MAX_SERIALIZE_DEPTH: int = 6
+const MAX_OBJECT_DEPTH: int = 2
+const MAX_NESTED_OBJECT_PROPS: int = 32
+const MAX_TRACKED_NODES: int = 16
+const MAX_TRACKED_PROPS_PER_NODE: int = 16
 const MAX_COLLECTION_ITEMS: int = 100
 const DEFAULT_SCENE_TREE_MAX_DEPTH: int = 4
 const MAX_SCENE_TREE_MAX_DEPTH: int = 32
@@ -141,6 +145,7 @@ func inspect_node(params: Dictionary) -> Dictionary:
 	if node == null:
 		return _err_result(ERR_NODE_NOT_FOUND, "NODE_NOT_FOUND: Node '%s' does not exist" % node_path, "NODE_NOT_FOUND")
 
+	var object_depth: int = clampi(_to_int(params.get("object_depth", 0), 0), 0, MAX_OBJECT_DEPTH)
 	var requested_props: Variant = params.get("properties", null)
 	var props_out: Dictionary = {}
 
@@ -154,15 +159,20 @@ func inspect_node(params: Dictionary) -> Dictionary:
 			var prop_name: String = (raw_prop as String).strip_edges()
 			if prop_name.is_empty():
 				continue
-			if prop_name in node:
-				props_out[prop_name] = serialize_variant(node.get(prop_name), 0)
+			if not prop_name.contains(".") and not prop_name.contains("["):
+				if _object_has_property(node, prop_name) or (prop_name in node and not node.has_method(prop_name)):
+					props_out[prop_name] = serialize_variant(node.get(prop_name), 0, object_depth, {})
+			else:
+				var resolved: Dictionary = _resolve_property_path(node, prop_name)
+				if bool(resolved.get("found", false)):
+					props_out[prop_name] = serialize_variant(resolved["value"], 0, object_depth, {})
 		if prop_list.size() > MAX_COLLECTION_ITEMS:
 			props_out["__truncated"] = true
 			props_out["__omitted"] = prop_list.size() - MAX_COLLECTION_ITEMS
 	elif requested_props != null and not (requested_props is Array):
 		return _err_result(ERR_INVALID_TELEMETRY_PARAMS, "INVALID_TELEMETRY_PARAMS: 'properties' must be an array of strings or null", "INVALID_TELEMETRY_PARAMS")
 	else:
-		_populate_default_properties(node, props_out)
+		_populate_default_properties(node, props_out, object_depth)
 
 	return _ok_result({
 		"path": String(node.get_path()) if node.is_inside_tree() else node_path,
@@ -195,14 +205,69 @@ func request_snapshot(params: Dictionary, callback: Callable) -> void:
 	})
 
 
-func collect_snapshot_now(include_performance: bool = false, include_custom: bool = true) -> Dictionary:
+func collect_snapshot_now(
+	include_performance: bool = false,
+	include_custom: bool = true,
+	track_nodes: Dictionary = {}
+) -> Dictionary:
 	var tree: SceneTree = _get_tree()
 	if tree == null:
 		return {}
 	var snap: Dictionary = _collect_snapshot(tree, include_performance, include_custom)
 	if not include_performance:
 		snap.erase("performance")
+	if not track_nodes.is_empty():
+		snap["tracked_nodes"] = _sample_tracked_nodes(tree, track_nodes)
 	return snap
+
+
+func _sample_tracked_nodes(tree: SceneTree, track_nodes: Dictionary) -> Dictionary:
+	var tracked_out: Dictionary = {}
+	var keys: Array = track_nodes.keys()
+	var node_limit: int = mini(keys.size(), MAX_TRACKED_NODES)
+	for i: int in range(node_limit):
+		var node_path: String = str(keys[i]).strip_edges()
+		if node_path.is_empty():
+			continue
+		var node: Node = _resolve_node(tree, node_path)
+		if node == null or not is_instance_valid(node):
+			tracked_out[node_path] = {"__missing": true}
+			continue
+		var raw_props: Variant = track_nodes[keys[i]]
+		var prop_list: Array = raw_props as Array if (raw_props is Array) else []
+		var node_data: Dictionary = {}
+		if prop_list.is_empty():
+			if node is Node3D:
+				node_data["global_position"] = serialize_variant((node as Node3D).global_position, 0)
+				node_data["rotation_degrees"] = serialize_variant((node as Node3D).rotation_degrees, 0)
+				if "velocity" in node:
+					node_data["velocity"] = serialize_variant(node.get("velocity"), 0)
+				if node is CharacterBody3D:
+					node_data["on_floor"] = (node as CharacterBody3D).is_on_floor()
+			elif node is Node2D:
+				node_data["global_position"] = serialize_variant((node as Node2D).global_position, 0)
+				node_data["rotation_degrees"] = serialize_variant((node as Node2D).rotation_degrees, 0)
+				if "velocity" in node:
+					node_data["velocity"] = serialize_variant(node.get("velocity"), 0)
+				if node is CharacterBody2D:
+					node_data["on_floor"] = (node as CharacterBody2D).is_on_floor()
+			elif node is Control:
+				node_data["global_position"] = serialize_variant((node as Control).global_position, 0)
+				node_data["size"] = serialize_variant((node as Control).size, 0)
+				node_data["visible"] = (node as Control).visible
+			else:
+				node_data["type"] = node.get_class()
+		else:
+			var p_limit: int = mini(prop_list.size(), MAX_TRACKED_PROPS_PER_NODE)
+			for p_idx: int in range(p_limit):
+				var expr: String = str(prop_list[p_idx]).strip_edges()
+				if expr.is_empty():
+					continue
+				var resolved: Dictionary = _resolve_property_path(node, expr)
+				if bool(resolved.get("found", false)):
+					node_data[expr] = serialize_variant(resolved["value"], 0, 1, {})
+		tracked_out[node_path] = node_data
+	return tracked_out
 
 
 func request_physics_query(params: Dictionary, callback: Callable) -> void:
@@ -639,7 +704,7 @@ func _traverse_scene_tree(
 	}
 
 
-func _populate_default_properties(node: Node, out: Dictionary) -> void:
+func _populate_default_properties(node: Node, out: Dictionary, object_depth: int = 0) -> void:
 	var priority_names: Array[String] = []
 	if node is Node3D:
 		priority_names.append_array(["position", "rotation_degrees", "scale", "global_position", "global_transform", "visible"])
@@ -654,7 +719,7 @@ func _populate_default_properties(node: Node, out: Dictionary) -> void:
 		if out.size() >= MAX_COLLECTION_ITEMS:
 			break
 		if prop_name in node:
-			out[prop_name] = serialize_variant(node.get(prop_name), 0)
+			out[prop_name] = serialize_variant(node.get(prop_name), 0, object_depth, {})
 
 	var prop_infos: Array[Dictionary] = node.get_property_list()
 	var omitted: int = 0
@@ -673,7 +738,7 @@ func _populate_default_properties(node: Node, out: Dictionary) -> void:
 		if out.size() >= MAX_COLLECTION_ITEMS:
 			omitted += 1
 			continue
-		out[name_val] = serialize_variant(node.get(name_val), 0)
+		out[name_val] = serialize_variant(node.get(name_val), 0, object_depth, {})
 	if omitted > 0:
 		out["__truncated"] = true
 		out["__omitted"] = omitted
@@ -740,7 +805,12 @@ static func _find_method_info(node: Node, method_name: String, arg_count: int) -
 	return first_match
 
 
-static func serialize_variant(value: Variant, depth: int = 0) -> Variant:
+static func serialize_variant(
+	value: Variant,
+	depth: int = 0,
+	object_depth: int = 0,
+	visited: Dictionary = {}
+) -> Variant:
 	var vtype: int = typeof(value)
 	match vtype:
 		TYPE_NIL:
@@ -820,9 +890,9 @@ static func serialize_variant(value: Variant, depth: int = 0) -> Variant:
 			var sig: Signal = value as Signal
 			return {"__type": "Signal", "name": String(sig.get_name())}
 		TYPE_ARRAY:
-			return _ser_array(value as Array, depth)
+			return _ser_array(value as Array, depth, object_depth, visited)
 		TYPE_DICTIONARY:
-			return _ser_dictionary(value as Dictionary, depth)
+			return _ser_dictionary(value as Dictionary, depth, object_depth, visited)
 		TYPE_PACKED_BYTE_ARRAY:
 			return _ser_packed_array(value as PackedByteArray, "PackedByteArray", depth)
 		TYPE_PACKED_INT32_ARRAY:
@@ -854,19 +924,31 @@ static func serialize_variant(value: Variant, depth: int = 0) -> Variant:
 					"name": String(n.name),
 					"path": String(n.get_path()) if n.is_inside_tree() else "",
 				}
+			var obj: Object = value as Object
+			var obj_id: int = obj.get_instance_id()
+			var summary: Dictionary = {}
 			if value is Resource:
 				var res: Resource = value as Resource
-				return {
+				summary = {
 					"__type": "Resource",
 					"class": res.get_class(),
 					"resource_path": res.resource_path,
 				}
-			var obj: Object = value as Object
-			return {
-				"__type": "Object",
-				"class": obj.get_class(),
-				"instance_id": obj.get_instance_id(),
-			}
+			else:
+				summary = {
+					"__type": "Object",
+					"class": obj.get_class(),
+					"instance_id": obj_id,
+				}
+			if visited.has(obj_id):
+				summary["__circular_ref"] = true
+				summary["instance_id"] = obj_id
+				return summary
+			if object_depth > 0 and depth < MAX_SERIALIZE_DEPTH:
+				var next_visited: Dictionary = visited.duplicate()
+				next_visited[obj_id] = true
+				summary["properties"] = _serialize_object_properties(obj, depth + 1, object_depth - 1, next_visited)
+			return summary
 		_:
 			return str(value)
 
@@ -883,13 +965,18 @@ static func _ser_vec4(v: Vector4) -> Dictionary:
 	return {"x": _safe_float(v.x), "y": _safe_float(v.y), "z": _safe_float(v.z), "w": _safe_float(v.w)}
 
 
-static func _ser_array(arr: Array, depth: int) -> Variant:
+static func _ser_array(
+	arr: Array,
+	depth: int,
+	object_depth: int = 0,
+	visited: Dictionary = {}
+) -> Variant:
 	if depth >= MAX_SERIALIZE_DEPTH:
 		return {"__truncated": true, "reason": "max_depth", "type": "Array", "size": arr.size()}
 	var items: Array = []
 	var limit: int = mini(arr.size(), MAX_COLLECTION_ITEMS)
 	for i: int in range(limit):
-		items.append(serialize_variant(arr[i], depth + 1))
+		items.append(serialize_variant(arr[i], depth + 1, object_depth, visited))
 	if arr.size() > MAX_COLLECTION_ITEMS:
 		return {"items": items, "__truncated": true, "reason": "max_items", "total": arr.size()}
 	return items
@@ -908,7 +995,12 @@ static func _ser_packed_array(arr: Variant, type_label: String, depth: int) -> V
 	return items
 
 
-static func _ser_dictionary(dict: Dictionary, depth: int) -> Dictionary:
+static func _ser_dictionary(
+	dict: Dictionary,
+	depth: int,
+	object_depth: int = 0,
+	visited: Dictionary = {}
+) -> Dictionary:
 	if depth >= MAX_SERIALIZE_DEPTH:
 		return {"__truncated": true, "reason": "max_depth", "type": "Dictionary", "size": dict.size()}
 	var out: Dictionary = {}
@@ -916,11 +1008,237 @@ static func _ser_dictionary(dict: Dictionary, depth: int) -> Dictionary:
 	var limit: int = mini(keys.size(), MAX_COLLECTION_ITEMS)
 	for i: int in range(limit):
 		var key: Variant = keys[i]
-		out[str(key)] = serialize_variant(dict[key], depth + 1)
+		out[str(key)] = serialize_variant(dict[key], depth + 1, object_depth, visited)
 	if keys.size() > MAX_COLLECTION_ITEMS:
 		out["__truncated"] = true
 		out["__omitted"] = keys.size() - MAX_COLLECTION_ITEMS
 	return out
+
+
+static func _serialize_object_properties(
+	obj: Object,
+	depth: int,
+	object_depth: int,
+	visited: Dictionary
+) -> Dictionary:
+	var out: Dictionary = {}
+	var prop_infos: Array[Dictionary] = obj.get_property_list()
+	var script_names: Array[String] = []
+	var editor_names: Array[String] = []
+	for info: Dictionary in prop_infos:
+		var pname: String = str(info.get("name", ""))
+		if pname.is_empty() or pname == "script" or pname == "resource_local_to_scene":
+			continue
+		var usage: int = int(info.get("usage", 0))
+		if (usage & PROPERTY_USAGE_INTERNAL) != 0:
+			continue
+		if (usage & PROPERTY_USAGE_CATEGORY) != 0 or (usage & PROPERTY_USAGE_GROUP) != 0 or (usage & PROPERTY_USAGE_SUBGROUP) != 0:
+			continue
+		if (usage & PROPERTY_USAGE_SCRIPT_VARIABLE) != 0:
+			script_names.append(pname)
+		elif (usage & PROPERTY_USAGE_EDITOR) != 0:
+			editor_names.append(pname)
+
+	var ordered: Array[String] = []
+	ordered.append_array(script_names)
+	ordered.append_array(editor_names)
+
+	var omitted: int = 0
+	for pname: String in ordered:
+		if out.has(pname):
+			continue
+		if out.size() >= MAX_NESTED_OBJECT_PROPS:
+			omitted += 1
+			continue
+		out[pname] = serialize_variant(obj.get(pname), depth, object_depth, visited)
+	if omitted > 0:
+		out["__truncated"] = true
+		out["__omitted"] = omitted
+	return out
+
+
+static func _object_has_property(obj: Object, prop_name: String) -> bool:
+	if obj == null or not is_instance_valid(obj):
+		return false
+	for info: Dictionary in obj.get_property_list():
+		if str(info.get("name", "")) == prop_name:
+			var usage: int = int(info.get("usage", 0))
+			if (usage & PROPERTY_USAGE_CATEGORY) != 0 or (usage & PROPERTY_USAGE_GROUP) != 0 or (usage & PROPERTY_USAGE_SUBGROUP) != 0:
+				continue
+			return true
+	return false
+
+
+static func _parse_property_path(expr: String) -> Array[Dictionary]:
+	var tokens: Array[Dictionary] = []
+	var n: int = expr.length()
+	var i: int = 0
+	while i < n:
+		var ch: String = expr[i]
+		if ch == ".":
+			i += 1
+			continue
+		if ch == "[":
+			var close_idx: int = expr.find("]", i + 1)
+			if close_idx == -1:
+				return []
+			var raw_idx: String = expr.substr(i + 1, close_idx - i - 1).strip_edges()
+			if raw_idx.is_empty():
+				return []
+			if (raw_idx.begins_with("\"") and raw_idx.ends_with("\"")) or (raw_idx.begins_with("'") and raw_idx.ends_with("'")):
+				raw_idx = raw_idx.substr(1, raw_idx.length() - 2)
+			tokens.append({"kind": "index", "raw": raw_idx})
+			i = close_idx + 1
+			continue
+		var start: int = i
+		while i < n and expr[i] != "." and expr[i] != "[":
+			i += 1
+		var field: String = expr.substr(start, i - start).strip_edges()
+		if not field.is_empty():
+			tokens.append({"kind": "field", "name": field})
+	return tokens
+
+
+static func _resolve_property_path(root: Variant, expr: String) -> Dictionary:
+	var tokens: Array[Dictionary] = _parse_property_path(expr)
+	if tokens.is_empty():
+		return {"found": false, "value": null}
+	var cur: Variant = root
+	for tok: Dictionary in tokens:
+		var kind: String = str(tok["kind"])
+		if kind == "index":
+			var raw_idx: String = str(tok["raw"])
+			var step_idx: Dictionary = _step_index_access(cur, raw_idx)
+			if not bool(step_idx.get("found", false)):
+				return {"found": false, "value": null}
+			cur = step_idx["value"]
+		else:
+			var fname: String = str(tok["name"])
+			var step_fld: Dictionary = _step_field_access(cur, fname)
+			if not bool(step_fld.get("found", false)):
+				return {"found": false, "value": null}
+			cur = step_fld["value"]
+	return {"found": true, "value": cur}
+
+
+static func _step_index_access(cur: Variant, raw_idx: String) -> Dictionary:
+	var vt: int = typeof(cur)
+	if vt == TYPE_DICTIONARY:
+		var d: Dictionary = cur as Dictionary
+		if d.has(raw_idx):
+			return {"found": true, "value": d[raw_idx]}
+		if raw_idx.is_valid_int():
+			var ikey: int = raw_idx.to_int()
+			if d.has(ikey):
+				return {"found": true, "value": d[ikey]}
+		return {"found": false, "value": null}
+	if not raw_idx.is_valid_int():
+		return {"found": false, "value": null}
+	var idx: int = raw_idx.to_int()
+	if vt == TYPE_ARRAY:
+		var arr: Array = cur as Array
+		if idx < 0:
+			idx = arr.size() + idx
+		if idx >= 0 and idx < arr.size():
+			return {"found": true, "value": arr[idx]}
+		return {"found": false, "value": null}
+	if vt in [
+		TYPE_PACKED_BYTE_ARRAY,
+		TYPE_PACKED_INT32_ARRAY,
+		TYPE_PACKED_INT64_ARRAY,
+		TYPE_PACKED_FLOAT32_ARRAY,
+		TYPE_PACKED_FLOAT64_ARRAY,
+		TYPE_PACKED_STRING_ARRAY,
+		TYPE_PACKED_VECTOR2_ARRAY,
+		TYPE_PACKED_VECTOR3_ARRAY,
+		TYPE_PACKED_COLOR_ARRAY,
+		TYPE_PACKED_VECTOR4_ARRAY,
+	]:
+		var sz: int = cur.size()
+		if idx < 0:
+			idx = sz + idx
+		if idx >= 0 and idx < sz:
+			return {"found": true, "value": cur[idx]}
+		return {"found": false, "value": null}
+	return {"found": false, "value": null}
+
+
+static func _step_field_access(cur: Variant, fname: String) -> Dictionary:
+	var vt: int = typeof(cur)
+	if vt == TYPE_OBJECT:
+		if cur == null or not is_instance_valid(cur):
+			return {"found": false, "value": null}
+		var obj: Object = cur as Object
+		if _object_has_property(obj, fname):
+			return {"found": true, "value": obj.get(fname)}
+		if fname in obj and not obj.has_method(fname):
+			return {"found": true, "value": obj.get(fname)}
+		return {"found": false, "value": null}
+	if vt == TYPE_DICTIONARY:
+		var d: Dictionary = cur as Dictionary
+		if d.has(fname):
+			return {"found": true, "value": d[fname]}
+		return {"found": false, "value": null}
+	match vt:
+		TYPE_VECTOR2:
+			var v2: Vector2 = cur as Vector2
+			if fname == "x": return {"found": true, "value": v2.x}
+			if fname == "y": return {"found": true, "value": v2.y}
+		TYPE_VECTOR2I:
+			var v2i: Vector2i = cur as Vector2i
+			if fname == "x": return {"found": true, "value": v2i.x}
+			if fname == "y": return {"found": true, "value": v2i.y}
+		TYPE_VECTOR3:
+			var v3: Vector3 = cur as Vector3
+			if fname == "x": return {"found": true, "value": v3.x}
+			if fname == "y": return {"found": true, "value": v3.y}
+			if fname == "z": return {"found": true, "value": v3.z}
+		TYPE_VECTOR3I:
+			var v3i: Vector3i = cur as Vector3i
+			if fname == "x": return {"found": true, "value": v3i.x}
+			if fname == "y": return {"found": true, "value": v3i.y}
+			if fname == "z": return {"found": true, "value": v3i.z}
+		TYPE_VECTOR4:
+			var v4: Vector4 = cur as Vector4
+			if fname == "x": return {"found": true, "value": v4.x}
+			if fname == "y": return {"found": true, "value": v4.y}
+			if fname == "z": return {"found": true, "value": v4.z}
+			if fname == "w": return {"found": true, "value": v4.w}
+		TYPE_QUATERNION:
+			var q: Quaternion = cur as Quaternion
+			if fname == "x": return {"found": true, "value": q.x}
+			if fname == "y": return {"found": true, "value": q.y}
+			if fname == "z": return {"found": true, "value": q.z}
+			if fname == "w": return {"found": true, "value": q.w}
+		TYPE_COLOR:
+			var c: Color = cur as Color
+			if fname == "r": return {"found": true, "value": c.r}
+			if fname == "g": return {"found": true, "value": c.g}
+			if fname == "b": return {"found": true, "value": c.b}
+			if fname == "a": return {"found": true, "value": c.a}
+		TYPE_RECT2:
+			var r2: Rect2 = cur as Rect2
+			if fname == "position": return {"found": true, "value": r2.position}
+			if fname == "size": return {"found": true, "value": r2.size}
+		TYPE_AABB:
+			var aabb: AABB = cur as AABB
+			if fname == "position": return {"found": true, "value": aabb.position}
+			if fname == "size": return {"found": true, "value": aabb.size}
+		TYPE_TRANSFORM3D:
+			var t3: Transform3D = cur as Transform3D
+			if fname == "origin": return {"found": true, "value": t3.origin}
+			if fname == "basis": return {"found": true, "value": t3.basis}
+		TYPE_BASIS:
+			var b: Basis = cur as Basis
+			if fname == "x": return {"found": true, "value": b.x}
+			if fname == "y": return {"found": true, "value": b.y}
+			if fname == "z": return {"found": true, "value": b.z}
+		TYPE_TRANSFORM2D:
+			var t2: Transform2D = cur as Transform2D
+			if fname == "origin": return {"found": true, "value": t2.origin}
+			if fname == "x": return {"found": true, "value": t2.x}
+			if fname == "y": return {"found": true, "value": t2.y}
+	return {"found": false, "value": null}
 
 
 static func _deserialize_arg(raw_value: Variant, expected_type: int) -> Dictionary:

@@ -4,7 +4,7 @@ const ERR_PERMISSION_DENIED: int = -32030
 const ERR_INVALID_INPUT: int = -32031
 const ERR_INPUT_BUSY: int = -32032
 
-const MAX_SEQUENCE_CAPTURES: int = 9
+const MAX_SEQUENCE_CAPTURES: int = 16
 const MAX_SEQUENCE_STEPS: int = 256
 const MAX_DURATION_TICKS: int = 6000
 const MAX_DURATION_MS: int = 120000
@@ -14,6 +14,8 @@ const DEFAULT_DOUBLE_TAP_GAP_TICKS: int = 4
 const DEFAULT_DRAG_TICKS: int = 8
 const MAX_TELEMETRY_SAMPLES_CAP: int = 600
 const DEFAULT_MAX_TELEMETRY_SAMPLES: int = 240
+const MAX_TRACKED_NODES: int = 16
+const MAX_TRACKED_PROPS_PER_NODE: int = 16
 const VALID_TELEMETRY_MODES: PackedStringArray = ["none", "on_capture", "per_tick"]
 
 const VALID_KINDS: PackedStringArray = [
@@ -35,6 +37,8 @@ const VALID_STEP_TYPES: PackedStringArray = [
 	"mouse_drag",
 	"mouse_wheel",
 	"capture",
+	"burst",
+	"marker",
 	"wait",
 ]
 
@@ -202,25 +206,29 @@ func send(params: Dictionary, callback: Callable) -> void:
 	if not is_timed:
 		_execute_instant_input(spec)
 		if callback.is_valid():
-			callback.call(true, {
+			var instant_res: Dictionary = {
 				"ok": true,
 				"completed": true,
 				"started_tick": start_tick,
 				"ended_tick": Engine.get_physics_frames(),
 				"active_actions": get_active_actions(),
-			})
+			}
+			_attach_resolved_position(instant_res, spec)
+			callback.call(true, instant_res)
 		return
 
 	var task_cb: Callable = callback if want_wait else Callable()
 	_start_timed_task(spec, task_cb, false)
 	if not want_wait and callback.is_valid():
-		callback.call(true, {
+		var async_res: Dictionary = {
 			"ok": true,
 			"completed": false,
 			"started_tick": start_tick,
 			"ended_tick": null,
 			"active_actions": get_active_actions(),
-		})
+		}
+		_attach_resolved_position(async_res, spec)
+		callback.call(true, async_res)
 
 
 func run_sequence(params: Dictionary, callback: Callable) -> void:
@@ -255,7 +263,7 @@ func run_sequence(params: Dictionary, callback: Callable) -> void:
 
 	var capture_interval_ticks: int = maxi(0, _to_int(params.get("capture_interval_ticks", 0), 0))
 	var capture_interval_ms: int = maxi(0, _to_int(params.get("capture_interval_ms", 0), 0))
-	var max_captures: int = clampi(_to_int(params.get("max_captures", MAX_SEQUENCE_CAPTURES), MAX_SEQUENCE_CAPTURES), 0, MAX_SEQUENCE_CAPTURES)
+	var max_captures: int = clampi(_to_int(params.get("max_captures", 9), 9), 0, MAX_SEQUENCE_CAPTURES)
 
 	var pause_after: bool = false
 	var raw_pause_after: Variant = params.get("pause_after", false)
@@ -282,6 +290,15 @@ func run_sequence(params: Dictionary, callback: Callable) -> void:
 					"INVALID_INPUT"
 				))
 			return
+
+	var tracked_parse: Dictionary = _parse_track_nodes(params.get("track_nodes", null))
+	if not bool(tracked_parse.get("ok", false)):
+		if callback.is_valid():
+			callback.call(false, tracked_parse["error"] as Dictionary)
+		return
+	var track_nodes_map: Dictionary = tracked_parse["nodes"] as Dictionary
+	if not track_nodes_map.is_empty() and record_telemetry == "none":
+		record_telemetry = "on_capture"
 
 	var telemetry_interval_ticks: int = clampi(_to_int(params.get("telemetry_interval_ticks", 1), 1), 1, 600)
 	var max_telemetry_samples: int = clampi(
@@ -342,6 +359,9 @@ func run_sequence(params: Dictionary, callback: Callable) -> void:
 		"paused_applied": false,
 		"started_while_paused": started_while_paused,
 		"record_telemetry": record_telemetry,
+		"track_nodes": track_nodes_map,
+		"active_marker": "",
+		"active_marker_used": false,
 		"telemetry_interval_ticks": telemetry_interval_ticks,
 		"max_telemetry_samples": max_telemetry_samples,
 		"include_performance": include_performance,
@@ -392,13 +412,15 @@ func _advance_active_tasks() -> void:
 					_active_sequence["active_subtasks"] = maxi(0, int(_active_sequence["active_subtasks"]) - 1)
 			var cb: Callable = task.get("callback", Callable()) as Callable
 			if cb.is_valid():
-				cb.call(true, {
+				var done_res: Dictionary = {
 					"ok": true,
 					"completed": true,
 					"started_tick": int(task["started_tick"]),
 					"ended_tick": Engine.get_physics_frames(),
 					"active_actions": get_active_actions(),
-				})
+				}
+				_attach_resolved_position(done_res, task.get("spec", {}) as Dictionary)
+				cb.call(true, done_res)
 			continue
 		idx += 1
 
@@ -520,6 +542,13 @@ func _advance_active_sequence(elapsed_ticks: int, elapsed_ms: int) -> void:
 			event_entry["captured"] = cap_ok
 			if not cap_ok:
 				event_entry["skipped"] = "max_captures_reached"
+		elif step_type == "marker":
+			var m_label: String = str(step.get("label", ""))
+			if m_label.is_empty():
+				m_label = "marker_%d" % int(step["orig_index"])
+			seq["active_marker"] = m_label
+			seq["active_marker_used"] = false
+			event_entry["label"] = m_label
 		elif step_type == "wait":
 			pass
 		else:
@@ -552,6 +581,10 @@ func _advance_active_sequence(elapsed_ticks: int, elapsed_ms: int) -> void:
 			seq["next_capture_ms"] = elapsed_ms + interval_ms
 		if trigger_interval:
 			var int_label: String = "t=%d" % cur_tick
+			var active_marker: String = str(seq.get("active_marker", ""))
+			if not active_marker.is_empty() and not bool(seq.get("active_marker_used", false)):
+				int_label = "%s t=%d" % [active_marker, cur_tick]
+				seq["active_marker_used"] = true
 			_trigger_sequence_capture(seq, int_label, {}, 0.75)
 
 	# Per-tick synchronized telemetry sampling when requested.
@@ -674,7 +707,8 @@ func _collect_sequence_telemetry(seq: Dictionary, elapsed_ticks: int) -> Diction
 	if not _telemetry_provider.is_valid():
 		return {}
 	var inc_perf: bool = bool(seq.get("include_performance", false))
-	var raw: Variant = _telemetry_provider.call(inc_perf, true)
+	var tracked: Dictionary = seq.get("track_nodes", {}) as Dictionary
+	var raw: Variant = _telemetry_provider.call(inc_perf, true, tracked)
 	if not (raw is Dictionary):
 		return {}
 	var snap: Dictionary = (raw as Dictionary).duplicate(true)
@@ -987,11 +1021,46 @@ func _compile_sequence_steps(raw_steps: Array) -> Dictionary:
 		else:
 			min_end_tick = maxi(min_end_tick, at_tick)
 
+		if step_type == "burst":
+			var raw_frames: Variant = step_dict.get("frames", step_dict.get("count", 4))
+			var burst_frames: int = clampi(_to_int(raw_frames, 4), 1, MAX_SEQUENCE_CAPTURES)
+			var raw_every: Variant = step_dict.get("every_ticks", step_dict.get("interval_ticks", 2))
+			var every_ticks: int = clampi(_to_int(raw_every, 2), 1, 600)
+			var base_label: String = str(step_dict.get("label", "")).strip_edges()
+			if base_label.is_empty():
+				base_label = "burst"
+			var raw_bov: Variant = step_dict.get("view_override", null)
+			var burst_ov: Dictionary = raw_bov as Dictionary if (raw_bov is Dictionary) else {}
+			var burst_q: float = float(step_dict.get("jpeg_quality", 0.75)) if _is_number(step_dict.get("jpeg_quality", null)) else 0.75
+			for k: int in range(burst_frames):
+				var offset_ticks: int = k * every_ticks
+				var cap_tick: int = at_tick + offset_ticks
+				var cap_ms: int = at_ms + int(round(float(offset_ticks) * (1000.0 / tps)))
+				var cap_entry: Dictionary = {
+					"orig_index": i,
+					"sub_index": k,
+					"type": "capture",
+					"use_ms": use_ms,
+					"at_tick": cap_tick,
+					"at_ms": cap_ms,
+					"label": "%s #%d" % [base_label, k + 1],
+					"view_override": burst_ov,
+					"jpeg_quality": burst_q,
+				}
+				if use_ms:
+					min_end_ms = maxi(min_end_ms, cap_ms)
+				else:
+					min_end_tick = maxi(min_end_tick, cap_tick)
+				compiled.append(cap_entry)
+			continue
+
 		if step_type == "capture":
 			entry["label"] = str(step_dict.get("label", ""))
 			var raw_ov: Variant = step_dict.get("view_override", null)
 			entry["view_override"] = raw_ov as Dictionary if (raw_ov is Dictionary) else {}
 			entry["jpeg_quality"] = float(step_dict.get("jpeg_quality", 0.75)) if _is_number(step_dict.get("jpeg_quality", null)) else 0.75
+		elif step_type == "marker":
+			entry["label"] = str(step_dict.get("label", "")).strip_edges()
 		elif step_type != "wait":
 			var spec_dict: Dictionary = step_dict.duplicate(true)
 			spec_dict["kind"] = step_type
@@ -1011,7 +1080,11 @@ func _compile_sequence_steps(raw_steps: Array) -> Dictionary:
 		var tb: int = int(b["at_ms"])
 		if ta != tb:
 			return ta < tb
-		return int(a["orig_index"]) < int(b["orig_index"])
+		var oa: int = int(a["orig_index"])
+		var ob: int = int(b["orig_index"])
+		if oa != ob:
+			return oa < ob
+		return int(a.get("sub_index", 0)) < int(b.get("sub_index", 0))
 	)
 	return {
 		"ok": true,
@@ -1098,18 +1171,28 @@ func _prepare_input_spec(params: Dictionary) -> Dictionary:
 		spec["key"] = key_name
 		spec["keycode"] = kc
 	elif kind == "mouse_move":
-		var has_pos: bool = _is_vec2_array(params.get("position", null))
+		var move_pt: Dictionary = _resolve_mouse_point(
+			params.get("position", null),
+			params.get("norm_pos", null),
+			params.get("world_pos", null)
+		)
+		if not bool(move_pt.get("ok", false)):
+			return move_pt
+		var has_pos: bool = bool(move_pt.get("has", false))
 		var has_delta: bool = _is_vec2_array(params.get("delta", null))
 		if not has_pos and not has_delta:
 			return {"ok": false, "error": _make_error(
 				ERR_INVALID_INPUT,
-				"INVALID_INPUT: 'mouse_move' requires 'position' or 'delta'",
+				"INVALID_INPUT: 'mouse_move' requires 'position', 'norm_pos', 'world_pos', or 'delta'",
 				"INVALID_INPUT"
 			)}
 		spec["has_position"] = has_pos
 		spec["has_delta"] = has_delta
-		spec["position"] = _to_vec2(params.get("position", null))
+		spec["position"] = move_pt["value"] as Vector2
 		spec["delta"] = _to_vec2(params.get("delta", null))
+		if bool(move_pt.get("resolved", false)):
+			spec["has_resolved_position"] = true
+			spec["resolved_position"] = move_pt["value"] as Vector2
 	elif kind == "mouse_button" or kind == "mouse_click":
 		var btn: MouseButton = _parse_mouse_button(params.get("button", "left"))
 		if btn == MOUSE_BUTTON_NONE:
@@ -1118,9 +1201,19 @@ func _prepare_input_spec(params: Dictionary) -> Dictionary:
 				"INVALID_INPUT: Unsupported mouse button '%s'" % str(params.get("button", "")),
 				"INVALID_INPUT"
 			)}
+		var btn_pt: Dictionary = _resolve_mouse_point(
+			params.get("position", null),
+			params.get("norm_pos", null),
+			params.get("world_pos", null)
+		)
+		if not bool(btn_pt.get("ok", false)):
+			return btn_pt
 		spec["button"] = btn
-		spec["has_position"] = _is_vec2_array(params.get("position", null))
-		spec["position"] = _to_vec2(params.get("position", null))
+		spec["has_position"] = bool(btn_pt.get("has", false))
+		spec["position"] = btn_pt["value"] as Vector2
+		if bool(btn_pt.get("resolved", false)):
+			spec["has_resolved_position"] = true
+			spec["resolved_position"] = btn_pt["value"] as Vector2
 	elif kind == "mouse_drag":
 		var drag_btn: MouseButton = _parse_mouse_button(params.get("button", "left"))
 		if drag_btn == MOUSE_BUTTON_NONE:
@@ -1129,23 +1222,45 @@ func _prepare_input_spec(params: Dictionary) -> Dictionary:
 				"INVALID_INPUT: Unsupported mouse button '%s'" % str(params.get("button", "")),
 				"INVALID_INPUT"
 			)}
+		var from_pt: Dictionary = _resolve_mouse_point(
+			params.get("from", null),
+			params.get("from_norm", null),
+			params.get("from_world", null)
+		)
+		if not bool(from_pt.get("ok", false)):
+			return from_pt
 		var raw_to: Variant = params.get("to", null)
 		if raw_to == null:
 			raw_to = params.get("position", null)
-		var has_to: bool = _is_vec2_array(raw_to)
+		var raw_to_norm: Variant = params.get("to_norm", null)
+		if raw_to_norm == null:
+			raw_to_norm = params.get("norm_pos", null)
+		var raw_to_world: Variant = params.get("to_world", null)
+		if raw_to_world == null:
+			raw_to_world = params.get("world_pos", null)
+		var to_pt: Dictionary = _resolve_mouse_point(raw_to, raw_to_norm, raw_to_world)
+		if not bool(to_pt.get("ok", false)):
+			return to_pt
+		var has_to: bool = bool(to_pt.get("has", false))
 		var has_delta: bool = _is_vec2_array(params.get("delta", null))
 		if not has_to and not has_delta:
 			return {"ok": false, "error": _make_error(
 				ERR_INVALID_INPUT,
-				"INVALID_INPUT: 'mouse_drag' requires 'position' (or 'to') or 'delta'",
+				"INVALID_INPUT: 'mouse_drag' requires 'position'/'to'/'to_norm'/'to_world' or 'delta'",
 				"INVALID_INPUT"
 			)}
 		spec["button"] = drag_btn
-		spec["has_from"] = _is_vec2_array(params.get("from", null))
-		spec["from_pos"] = _to_vec2(params.get("from", null))
+		spec["has_from"] = bool(from_pt.get("has", false))
+		spec["from_pos"] = from_pt["value"] as Vector2
 		spec["has_to"] = has_to
-		spec["to_pos"] = _to_vec2(raw_to)
+		spec["to_pos"] = to_pt["value"] as Vector2
 		spec["delta"] = _to_vec2(params.get("delta", null))
+		if bool(to_pt.get("resolved", false)):
+			spec["has_resolved_position"] = true
+			spec["resolved_position"] = to_pt["value"] as Vector2
+		elif bool(from_pt.get("resolved", false)):
+			spec["has_resolved_position"] = true
+			spec["resolved_position"] = from_pt["value"] as Vector2
 		if not has_ticks and not has_ms:
 			spec["duration_ticks"] = DEFAULT_DRAG_TICKS
 	elif kind == "mouse_wheel":
@@ -1163,9 +1278,19 @@ func _prepare_input_spec(params: Dictionary) -> Dictionary:
 				"INVALID_INPUT: 'mouse_wheel' requires wheel_up/wheel_down or delta",
 				"INVALID_INPUT"
 			)}
+		var wheel_pt: Dictionary = _resolve_mouse_point(
+			params.get("position", null),
+			params.get("norm_pos", null),
+			params.get("world_pos", null)
+		)
+		if not bool(wheel_pt.get("ok", false)):
+			return wheel_pt
 		spec["button"] = wheel_btn
-		spec["has_position"] = _is_vec2_array(params.get("position", null))
-		spec["position"] = _to_vec2(params.get("position", null))
+		spec["has_position"] = bool(wheel_pt.get("has", false))
+		spec["position"] = wheel_pt["value"] as Vector2
+		if bool(wheel_pt.get("resolved", false)):
+			spec["has_resolved_position"] = true
+			spec["resolved_position"] = wheel_pt["value"] as Vector2
 
 	return {"ok": true, "spec": spec}
 
@@ -1297,6 +1422,138 @@ static func _to_vec2(value: Variant) -> Vector2:
 
 static func _now_unix_ms() -> int:
 	return int(round(Time.get_unix_time_from_system() * 1000.0))
+
+
+static func _attach_resolved_position(payload: Dictionary, spec: Dictionary) -> void:
+	if bool(spec.get("has_resolved_position", false)):
+		var rp: Vector2 = spec.get("resolved_position", Vector2.ZERO) as Vector2
+		payload["resolved_position"] = [rp.x, rp.y]
+
+
+func _resolve_mouse_point(raw_pos: Variant, raw_norm: Variant, raw_world: Variant) -> Dictionary:
+	if raw_norm != null:
+		if not _is_vec2_array(raw_norm):
+			return {"ok": false, "error": _make_error(
+				ERR_INVALID_INPUT,
+				"INVALID_INPUT: 'norm_pos' must be [nx, ny] numbers",
+				"INVALID_INPUT"
+			)}
+		var root_vp: Viewport = _get_root_viewport()
+		if root_vp == null:
+			return {"ok": false, "error": _make_error(
+				ERR_INVALID_INPUT,
+				"INVALID_INPUT: Root viewport is unavailable for norm_pos",
+				"INVALID_INPUT"
+			)}
+		var vp_size: Vector2 = root_vp.get_visible_rect().size
+		var nvec: Vector2 = _to_vec2(raw_norm)
+		var px: Vector2 = Vector2(nvec.x * vp_size.x, nvec.y * vp_size.y)
+		return {"ok": true, "has": true, "value": px, "resolved": true}
+
+	if raw_world != null:
+		if not (raw_world is Array):
+			return {"ok": false, "error": _make_error(
+				ERR_INVALID_INPUT,
+				"INVALID_INPUT: 'world_pos' must be [x, y, z] or [x, y]",
+				"INVALID_INPUT"
+			)}
+		var warr: Array = raw_world as Array
+		var root_vp_w: Viewport = _get_root_viewport()
+		if root_vp_w == null:
+			return {"ok": false, "error": _make_error(
+				ERR_INVALID_INPUT,
+				"INVALID_INPUT: Root viewport is unavailable for world_pos",
+				"INVALID_INPUT"
+			)}
+		if warr.size() == 3 and _is_number(warr[0]) and _is_number(warr[1]) and _is_number(warr[2]):
+			var cam3d: Camera3D = root_vp_w.get_camera_3d()
+			if cam3d == null:
+				return {"ok": false, "error": _make_error(
+					ERR_INVALID_INPUT,
+					"INVALID_INPUT: No active 3D camera on main viewport for world_pos",
+					"INVALID_INPUT"
+				)}
+			var pt3: Vector3 = Vector3(float(warr[0]), float(warr[1]), float(warr[2]))
+			if cam3d.is_position_behind(pt3):
+				return {"ok": false, "error": _make_error(
+					ERR_INVALID_INPUT,
+					"INVALID_INPUT: world_pos is behind the active 3D camera",
+					"INVALID_INPUT"
+				)}
+			var projected3: Vector2 = cam3d.unproject_position(pt3)
+			return {"ok": true, "has": true, "value": projected3, "resolved": true}
+		if warr.size() == 2 and _is_number(warr[0]) and _is_number(warr[1]):
+			var pt2: Vector2 = Vector2(float(warr[0]), float(warr[1]))
+			var projected2: Vector2 = root_vp_w.get_canvas_transform() * pt2
+			return {"ok": true, "has": true, "value": projected2, "resolved": true}
+		return {"ok": false, "error": _make_error(
+			ERR_INVALID_INPUT,
+			"INVALID_INPUT: 'world_pos' must be [x, y, z] or [x, y] of finite numbers",
+			"INVALID_INPUT"
+		)}
+
+	if raw_pos != null:
+		if not _is_vec2_array(raw_pos):
+			return {"ok": false, "error": _make_error(
+				ERR_INVALID_INPUT,
+				"INVALID_INPUT: 'position' must be [x, y] numbers",
+				"INVALID_INPUT"
+			)}
+		return {"ok": true, "has": true, "value": _to_vec2(raw_pos), "resolved": false}
+
+	return {"ok": true, "has": false, "value": Vector2.ZERO, "resolved": false}
+
+
+static func _parse_track_nodes(raw: Variant) -> Dictionary:
+	var out: Dictionary = {}
+	if raw == null:
+		return {"ok": true, "nodes": out}
+	if raw is Array:
+		var arr: Array = raw as Array
+		var limit: int = mini(arr.size(), MAX_TRACKED_NODES)
+		for i: int in range(limit):
+			var item: Variant = arr[i]
+			if not (item is String):
+				return {"ok": false, "error": _make_error(
+					ERR_INVALID_INPUT,
+					"INVALID_INPUT: 'track_nodes' array elements must be node path strings",
+					"INVALID_INPUT"
+				)}
+			var p: String = (item as String).strip_edges()
+			if not p.is_empty():
+				out[p] = []
+		return {"ok": true, "nodes": out}
+	if raw is Dictionary:
+		var d: Dictionary = raw as Dictionary
+		var keys: Array = d.keys()
+		var k_limit: int = mini(keys.size(), MAX_TRACKED_NODES)
+		for i: int in range(k_limit):
+			var node_path: String = str(keys[i]).strip_edges()
+			if node_path.is_empty():
+				continue
+			var prop_val: Variant = d[keys[i]]
+			var props: Array[String] = []
+			if prop_val is Array:
+				var p_arr: Array = prop_val as Array
+				var p_limit: int = mini(p_arr.size(), MAX_TRACKED_PROPS_PER_NODE)
+				for j: int in range(p_limit):
+					if p_arr[j] is String:
+						var expr: String = (p_arr[j] as String).strip_edges()
+						if not expr.is_empty():
+							props.append(expr)
+			elif prop_val != null:
+				return {"ok": false, "error": _make_error(
+					ERR_INVALID_INPUT,
+					"INVALID_INPUT: 'track_nodes' values must be arrays of property path strings",
+					"INVALID_INPUT"
+				)}
+			out[node_path] = props
+		return {"ok": true, "nodes": out}
+	return {"ok": false, "error": _make_error(
+		ERR_INVALID_INPUT,
+		"INVALID_INPUT: 'track_nodes' must be an array of node paths or a map of node_path -> property list",
+		"INVALID_INPUT"
+	)}
 
 
 static func _make_error(code: int, message: String, rpc_code: String) -> Dictionary:
