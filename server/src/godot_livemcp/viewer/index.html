@@ -122,9 +122,14 @@
           </div>
 
           <div id="viewer-toast" class="viewer-toast" role="status" aria-live="polite" hidden>
-            <svg class="icon icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <svg id="viewer-toast-icon-ok" class="icon icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
               <circle cx="8" cy="8" r="6"></circle>
               <path d="M5.5 8.2L7.3 10l3.4-3.8"></path>
+            </svg>
+            <svg id="viewer-toast-icon-error" class="icon icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false" hidden>
+              <circle cx="8" cy="8" r="6"></circle>
+              <path d="M8 5v3.5"></path>
+              <circle cx="8" cy="11.2" r="0.6" fill="currentColor"></circle>
             </svg>
             <span id="viewer-toast-text"></span>
           </div>

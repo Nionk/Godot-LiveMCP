@@ -579,7 +579,7 @@ body {
   border: var(--border-hairline) solid var(--color-border-default);
   border-radius: var(--inspector-radius);
   min-width: 0;
-  overflow: hidden;
+  overflow: visible;
 }
 
 .inspector-tabs {
@@ -589,6 +589,8 @@ body {
   padding: var(--space-2);
   background-color: var(--color-surface-page);
   border-bottom: var(--border-hairline) solid var(--color-border-default);
+  border-top-left-radius: var(--inspector-radius);
+  border-top-right-radius: var(--inspector-radius);
 }
 
 .tab-btn {
@@ -644,7 +646,9 @@ body {
   gap: var(--space-3);
   padding: var(--inspector-pad);
   min-width: 0;
-  overflow-y: auto;
+  overflow: visible;
+  border-bottom-left-radius: var(--inspector-radius);
+  border-bottom-right-radius: var(--inspector-radius);
 }
 
 .panel-header {

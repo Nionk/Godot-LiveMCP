@@ -68,6 +68,8 @@
     activeInputsHud: document.getElementById("active-inputs-hud"),
     activeInputsKeys: document.getElementById("active-inputs-keys"),
     viewerToast: document.getElementById("viewer-toast"),
+    viewerToastIconOk: document.getElementById("viewer-toast-icon-ok"),
+    viewerToastIconError: document.getElementById("viewer-toast-icon-error"),
     viewerToastText: document.getElementById("viewer-toast-text"),
     btnReturnAgent: document.getElementById("btn-return-agent"),
     orbitRow: document.getElementById("orbit-presets-row"),
@@ -104,6 +106,7 @@
   var state = {
     ws: null,
     wsOpen: false,
+    unauthorizedError: false,
     godotConnected: false,
     reconnecting: false,
     headless: false,
@@ -144,7 +147,8 @@
     dragLastY: 0,
     lastDragSentAt: 0,
     dragFlushTimer: null,
-    pendingPeekPatch: null
+    pendingPeekPatch: null,
+    pendingPeekRollback: null
   };
 
   function sendWs(payload) {
@@ -159,8 +163,23 @@
     if (!els.viewerToast || !els.viewerToastText) {
       return;
     }
+    var errFlag = Boolean(isError);
     els.viewerToastText.textContent = message;
-    els.viewerToast.dataset.tone = isError ? "error" : "ok";
+    els.viewerToast.dataset.tone = errFlag ? "error" : "ok";
+    if (els.viewerToastIconOk) {
+      if (errFlag) {
+        els.viewerToastIconOk.setAttribute("hidden", "");
+      } else {
+        els.viewerToastIconOk.removeAttribute("hidden");
+      }
+    }
+    if (els.viewerToastIconError) {
+      if (errFlag) {
+        els.viewerToastIconError.removeAttribute("hidden");
+      } else {
+        els.viewerToastIconError.setAttribute("hidden", "");
+      }
+    }
     els.viewerToast.hidden = false;
     if (state.toastTimer) {
       window.clearTimeout(state.toastTimer);
@@ -241,18 +260,18 @@
     var badgeState = "connecting";
     var badgeText = "CONNECTING";
 
-    if (!token) {
+    if (!token || state.unauthorizedError) {
       badgeState = "error";
       badgeText = "DISCONNECTED";
-    } else if (state.headless) {
-      badgeState = "headless";
-      badgeText = "HEADLESS";
     } else if (state.reconnecting) {
       badgeState = "reconnecting";
       badgeText = "RECONNECTING";
     } else if (!state.wsOpen || !state.godotConnected) {
       badgeState = state.wsOpen ? "connecting" : "disconnected";
       badgeText = state.wsOpen ? "WAITING FOR GODOT" : "DISCONNECTED";
+    } else if (state.headless) {
+      badgeState = "headless";
+      badgeText = "HEADLESS";
     } else if (state.paused) {
       badgeState = "paused";
       badgeText = "PAUSED BY YOU";
@@ -296,7 +315,7 @@
 
     if (els.stageEmpty && els.canvas) {
       var hasFrame = els.canvas.dataset.hasFrame === "true";
-      if (state.headless) {
+      if (state.godotConnected && state.headless) {
         els.stageEmpty.hidden = false;
         els.stageHeading.textContent = "Headless session active";
         els.stageSubtitle.textContent = "Viewport rendering is unavailable in headless mode. Telemetry, scene tree, input, and logs remain live.";
@@ -307,6 +326,10 @@
           els.stageHeading.textContent = "Viewer token required";
           els.stageSubtitle.textContent = "Open this viewer through godot_open_viewer or the Godot Editor dock.";
           showStageNotice("Missing viewer token in URL.");
+        } else if (state.unauthorizedError) {
+          els.stageHeading.textContent = "Session unauthorized";
+          els.stageSubtitle.textContent = "Reopen this viewer from godot_open_viewer or the Godot Editor dock.";
+          showStageNotice("Unauthorized session token. Reopen the viewer from MCP.");
         } else if (state.godotConnected) {
           els.stageHeading.textContent = "Starting stream";
           els.stageSubtitle.textContent = "Waiting for the first encoded GAV1 viewport frame from Godot.";
@@ -314,9 +337,13 @@
         } else {
           els.stageHeading.textContent = "Awaiting live stream";
           els.stageSubtitle.textContent = "Connect a windowed Godot session to monitor live frames, inspect telemetry, and take control.";
+          showStageNotice("");
         }
       } else {
         els.stageEmpty.hidden = true;
+        if (!state.unauthorizedError) {
+          showStageNotice("");
+        }
       }
     }
 
@@ -937,6 +964,39 @@
   }
 
   function sendPeekConfig(config) {
+    if (state.wsOpen) {
+      if (!state.pendingPeekRollback) {
+        state.pendingPeekRollback = {
+          peekActive: state.peekActive,
+          viewSource: state.viewSource,
+          aspectPreset: state.aspectPreset,
+          orbitPreset: state.orbitPreset,
+          orbit: {
+            yaw_deg: state.orbit.yaw_deg,
+            pitch_deg: state.orbit.pitch_deg,
+            distance: state.orbit.distance
+          },
+          cam2d: {
+            x: state.cam2d.x,
+            y: state.cam2d.y,
+            zoom: state.cam2d.zoom
+          }
+        };
+      }
+      if (config.view_source) {
+        state.viewSource = config.view_source;
+      }
+      if (config.aspect_preset) {
+        state.aspectPreset = config.aspect_preset;
+      }
+      if (config.preset) {
+        state.orbitPreset = config.preset;
+      }
+      updateViewControlsUi();
+      sendWs({ type: "camera_peek", config: config });
+      return;
+    }
+
     state.peekActive = true;
     if (config.view_source) {
       state.viewSource = config.view_source;
@@ -949,7 +1009,6 @@
     }
     updateViewControlsUi();
     updateStatusUi();
-    sendWs({ type: "camera_peek", config: config });
   }
 
   function scheduleThrottledPeek(config) {
@@ -1444,6 +1503,7 @@
     var p = ev.params || {};
 
     if (method === "event.viewer_status") {
+      state.pendingPeekRollback = null;
       if (els.btnPause) {
         els.btnPause.removeAttribute("aria-busy");
       }
@@ -1483,6 +1543,11 @@
       var st = String(p.status || "");
       state.reconnecting = st === "reconnecting";
       state.godotConnected = st === "connected";
+      if (st === "disconnected") {
+        state.headless = false;
+        state.windowMinimized = false;
+        state.pendingPeekRollback = null;
+      }
       updateStatusUi();
       if (state.godotConnected) {
         sendWs({ type: "request_telemetry" });
@@ -1490,17 +1555,26 @@
       }
     } else if (method === "event.session_info") {
       state.godotConnected = Boolean(p.connected);
-      if (typeof p.headless === "boolean") {
-        state.headless = p.headless;
-      }
-      if (typeof p.project_name === "string") {
-        state.sessionName = p.project_name;
-      }
-      if (typeof p.renderer === "string") {
-        state.rendererName = p.renderer;
-      }
-      if (typeof p.godot_version === "string") {
-        state.godotVersion = p.godot_version;
+      if (!state.godotConnected) {
+        state.headless = false;
+        state.windowMinimized = false;
+        state.sessionName = "";
+        state.rendererName = "";
+        state.godotVersion = "";
+        state.pendingPeekRollback = null;
+      } else {
+        if (typeof p.headless === "boolean") {
+          state.headless = p.headless;
+        }
+        if (typeof p.project_name === "string") {
+          state.sessionName = p.project_name;
+        }
+        if (typeof p.renderer === "string") {
+          state.rendererName = p.renderer;
+        }
+        if (typeof p.godot_version === "string") {
+          state.godotVersion = p.godot_version;
+        }
       }
       updateStatusUi();
     } else if (method === "event.activity") {
@@ -1576,6 +1650,7 @@
       }
       if (msg.type === "auth_ok") {
         state.wsOpen = true;
+        state.unauthorizedError = false;
         state.reconnecting = false;
         state.reconnectDelay = RECONNECT_MIN_DELAY;
         state.godotConnected = Boolean(msg.connected);
@@ -1619,6 +1694,18 @@
         if (els.btnReturnAgent) {
           els.btnReturnAgent.removeAttribute("aria-busy");
         }
+        if (state.pendingPeekRollback) {
+          var prev = state.pendingPeekRollback;
+          state.pendingPeekRollback = null;
+          state.peekActive = prev.peekActive;
+          state.viewSource = prev.viewSource;
+          state.aspectPreset = prev.aspectPreset;
+          state.orbitPreset = prev.orbitPreset;
+          state.orbit = prev.orbit;
+          state.cam2d = prev.cam2d;
+          updateViewControlsUi();
+          updateStatusUi();
+        }
         showToast(String(msg.error), true);
       }
     });
@@ -1626,6 +1713,7 @@
     ws.addEventListener("close", function (event) {
       state.wsOpen = false;
       if (event.code === 4001) {
+        state.unauthorizedError = true;
         showStageNotice("Unauthorized session token. Reopen the viewer from MCP.");
         updateStatusUi();
         return;

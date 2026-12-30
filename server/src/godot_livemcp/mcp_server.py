@@ -230,7 +230,13 @@ def create_mcp_server(
             web_server.broadcast_event(
                 {
                     "method": "event.session_info",
-                    "params": {"connected": False},
+                    "params": {
+                        "connected": False,
+                        "headless": False,
+                        "project_name": "",
+                        "renderer": "",
+                        "godot_version": "",
+                    },
                 }
             )
             return res

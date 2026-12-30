@@ -978,3 +978,132 @@ async def test_open_in_browser_app_window_and_fallback(monkeypatch: pytest.Monke
         assert opened_urls == [web_server.viewer_url]
     finally:
         await web_server.stop()
+
+
+async def test_viewer_mobile_listbox_unclipped_headless_reset_and_peek_error_rollback() -> None:
+    """Covers Round 1 review fixes:
+    1. Open ARIA listbox in empty Logs panel is unclipped at mobile 375px.
+    2. event.session_info(connected=False) clears HEADLESS badge and notice.
+    3. WS error response to camera_peek rolls back peek state and renders error alert icon.
+    """
+    config = ServerConfig(viewer_port=0)
+    frame_buffer = FrameRingBuffer()
+    pause_gate = PauseGate()
+    session = _StubSessionManager()
+    session._session_info["headless"] = True
+    web_server = ViewerWebServer(config, session, frame_buffer, pause_gate)  # type: ignore[arg-type]
+
+    # Empty logs stub so Logs panel starts with 0 entries.
+    orig_rpc = session.rpc
+
+    async def empty_logs_rpc(
+        method: str,
+        params: dict[str, Any] | None = None,
+        timeout: float = 10.0,
+    ) -> dict[str, Any]:
+        if method == "logs.get":
+            return {"engine_logger": True, "last_id": 0, "entries": []}
+        return await orig_rpc(method, params, timeout=timeout)
+
+    session.rpc = empty_logs_rpc  # type: ignore[method-assign]
+
+    await web_server.start()
+    try:
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(channel="chrome", headless=True)
+            page = await browser.new_page(viewport={"width": 375, "height": 812})
+            try:
+                await page.goto(web_server.viewer_url, wait_until="networkidle")
+
+                # Initially connected in headless mode -> HEADLESS badge + stage notice visible.
+                await page.wait_for_function(
+                    """() => {
+                        const badge = document.querySelector('#status-badge');
+                        return badge && badge.textContent.includes('HEADLESS');
+                    }""",
+                    timeout=5_000,
+                )
+                assert await page.locator("#stage-notice").is_visible()
+
+                # 1. Open custom ARIA listbox in EMPTY Logs panel at mobile 375px -> all options unclipped.
+                await page.locator("#tab-logs").click()
+                await page.locator("#logs-empty").wait_for(state="visible", timeout=3_000)
+                await page.locator("#log-level-trigger").click()
+                await page.locator("#log-level-listbox").wait_for(state="visible", timeout=3_000)
+                await page.locator("#log-level-listbox").scroll_into_view_if_needed()
+
+                clip_report = await page.evaluate(
+                    """() => {
+                        const menu = document.querySelector('#log-level-listbox');
+                        const opts = [...menu.querySelectorAll('[role="option"]')];
+                        const vw = document.documentElement.clientWidth;
+                        const clipped = [];
+                        for (const opt of opts) {
+                            const r = opt.getBoundingClientRect();
+                            if (r.width <= 0 || r.height <= 0) {
+                                clipped.push(opt.id + ': zero size');
+                                continue;
+                            }
+                            if (r.left < 0 || r.right > vw + 1) {
+                                clipped.push(`${opt.id}: horizontal bounds [${r.left}, ${r.right}] vs ${vw}`);
+                                continue;
+                            }
+                            for (let a = menu.parentElement; a && a !== document.body; a = a.parentElement) {
+                                const cs = getComputedStyle(a);
+                                const clipsY = ['hidden', 'clip', 'auto', 'scroll'].includes(cs.overflowY);
+                                const clipsX = ['hidden', 'clip', 'auto', 'scroll'].includes(cs.overflowX);
+                                const ar = a.getBoundingClientRect();
+                                if (clipsY && (r.bottom > ar.bottom + 1 || r.top < ar.top - 1)) {
+                                    clipped.push(`${opt.id}: clipped vertically by ${a.className}`);
+                                }
+                                if (clipsX && (r.right > ar.right + 1 || r.left < ar.left - 1)) {
+                                    clipped.push(`${opt.id}: clipped horizontally by ${a.className}`);
+                                }
+                            }
+                            const cx = r.left + r.width / 2;
+                            const cy = r.top + r.height / 2;
+                            const hit = document.elementFromPoint(cx, cy);
+                            if (!hit || (hit !== opt && !opt.contains(hit))) {
+                                clipped.push(`${opt.id}: obscured at center by ${hit ? hit.tagName + '#' + hit.id : 'none'}`);
+                            }
+                        }
+                        return { optionCount: opts.length, clipped };
+                    }"""
+                )
+                assert clip_report["optionCount"] == 4
+                assert not clip_report["clipped"], f"Listbox options clipped on mobile 375px: {clip_report['clipped']}"
+                await page.keyboard.press("Escape")
+
+                # 2. event.session_info(connected=False) clears HEADLESS badge and stale notice.
+                session.connected = False
+                web_server.broadcast_event(
+                    {
+                        "method": "event.session_info",
+                        "params": {"connected": False},
+                    }
+                )
+                await page.wait_for_function(
+                    """() => {
+                        const badge = document.querySelector('#status-badge');
+                        return badge && badge.textContent.includes('WAITING FOR GODOT') && badge.dataset.state !== 'headless';
+                    }""",
+                    timeout=5_000,
+                )
+                assert await page.locator("#stage-notice").is_hidden()
+                assert "waiting" in (await page.locator("#footer-session").text_content() or "").lower()
+
+                # 3. camera_peek while disconnected returns WS error -> rolls back peek state & shows alert icon.
+                await page.locator('[data-view-source="detached_3d"]').click()
+                await page.locator("#viewer-toast").wait_for(state="visible", timeout=5_000)
+                assert await page.locator("#viewer-toast").get_attribute("data-tone") == "error"
+                assert await page.locator("#viewer-toast-icon-error").is_visible()
+                assert await page.locator("#viewer-toast-icon-ok").is_hidden()
+                assert await page.locator("#btn-return-agent").is_hidden()
+                assert await page.locator("#peek-indicator").is_hidden()
+                assert await page.locator('[data-view-source="main"]').get_attribute("aria-checked") == "true"
+                assert await page.locator('[data-view-source="detached_3d"]').get_attribute("aria-checked") == "false"
+            finally:
+                await browser.close()
+    finally:
+        await web_server.stop()
+
