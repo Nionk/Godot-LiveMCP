@@ -11,6 +11,7 @@ var _owner: Node = null
 var _capture_provider: Callable = Callable()
 
 var _stepping: bool = false
+var _awaiting_capture: bool = false
 var _step_remaining: int = 0
 var _step_target: int = 0
 var _step_start_tick: int = 0
@@ -29,7 +30,7 @@ func set_capture_provider(capture_provider: Callable) -> void:
 
 
 func is_stepping() -> bool:
-	return _stepping
+	return _stepping or _awaiting_capture
 
 
 func execute(params: Dictionary, callback: Callable) -> void:
@@ -81,7 +82,7 @@ func execute(params: Dictionary, callback: Callable) -> void:
 					"physics_tick": Engine.get_physics_frames(),
 				})
 		"step_ticks":
-			if _stepping:
+			if _stepping or _awaiting_capture:
 				if callback.is_valid():
 					callback.call(false, _make_error(
 						ERR_TIME_BUSY,
@@ -162,16 +163,21 @@ func on_physics_tick() -> void:
 			cb.call(true, result)
 		return
 
+	_awaiting_capture = true
+	_step_callback = cb
 	_capture_provider.call(
 		func(ok: bool, payload: Dictionary) -> void:
 			if req_gen != _step_generation:
 				return
+			_awaiting_capture = false
+			var done_cb: Callable = _step_callback
+			_step_callback = Callable()
 			if ok:
 				result["frame"] = payload
 			else:
 				result["frame_error"] = payload
-			if cb.is_valid():
-				cb.call(true, result),
+			if done_cb.is_valid():
+				done_cb.call(true, result),
 		{},
 		0.75
 	)
@@ -184,6 +190,7 @@ func on_client_disconnected() -> void:
 			tree.paused = true
 	_step_generation += 1
 	_stepping = false
+	_awaiting_capture = false
 	_step_remaining = 0
 	_step_target = 0
 	_step_capture_after = false
@@ -192,9 +199,10 @@ func on_client_disconnected() -> void:
 
 func _cancel_pending_step() -> void:
 	_step_generation += 1
-	if not _stepping:
+	if not _stepping and not _awaiting_capture:
 		return
 	_stepping = false
+	_awaiting_capture = false
 	_step_remaining = 0
 	_step_target = 0
 	_step_capture_after = false

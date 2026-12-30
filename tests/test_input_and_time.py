@@ -839,3 +839,235 @@ async def test_disconnect_and_pause_release_held_inputs(
         out_file.close()
         err_file.close()
         assert _wait_for_pid_exit(godot_pid, timeout=5.0)
+
+
+async def test_mcp_time_control_step_ticks_returns_image_content(
+    godot_bin: Path,
+    repo_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _isolate_sessions_dir(monkeypatch, tmp_path)
+    frame_buffer = FrameRingBuffer()
+    pause_gate = PauseGate()
+    manager = GodotSessionManager(ServerConfig(), frame_buffer)
+    server = ViewerWebServer(ServerConfig(viewer_port=0), manager, frame_buffer, pause_gate)
+    managed_pid: int | None = None
+    try:
+        await server.start()
+        await manager.launch(
+            project_path=str(repo_root),
+            scene="res://demo/main_3d.tscn",
+            godot_path=str(godot_bin),
+            headless=False,
+        )
+        managed_pid = manager.managed_pid
+
+        mcp = create_mcp_server(manager, server, frame_buffer, pause_gate)
+        res = await mcp.call_tool(
+            "godot_time_control",
+            {"command": "step_ticks", "ticks": 5, "capture_after": True},
+        )
+        blocks = _tool_blocks(res)
+        assert len(blocks) == 2, f"Expected [ImageContent, TextContent], got {blocks!r}"
+        assert blocks[0].type == "image"
+        assert blocks[0].mime_type == "image/jpeg"
+        assert blocks[1].type == "text"
+
+        img = _decode_rgb_jpeg(base64.b64decode(blocks[0].data))
+        _assert_non_blank(img, "godot_time_control step_ticks")
+
+        payload_text = blocks[1].text
+        assert "jpeg_base64" not in payload_text
+        payload = json.loads(payload_text)
+        assert payload["paused"] is True
+        assert payload["stepped_ticks"] == 5
+        assert isinstance(payload["frame"], dict)
+        assert "jpeg_base64" not in payload["frame"]
+        assert frame_buffer.latest() is not None
+    finally:
+        await server.stop()
+        await manager.stop()
+        assert _wait_for_pid_exit(managed_pid, timeout=5.0)
+
+
+async def test_key_case_insensitive_release_leaves_no_stuck_keys(
+    godot_bin: Path,
+    repo_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _isolate_sessions_dir(monkeypatch, tmp_path)
+    manager = GodotSessionManager(ServerConfig(), FrameRingBuffer())
+    managed_pid: int | None = None
+    try:
+        await manager.launch(
+            project_path=str(repo_root),
+            scene="res://demo/main_3d.tscn",
+            godot_path=str(godot_bin),
+            headless=True,
+        )
+        managed_pid = manager.managed_pid
+
+        press_a = await manager.rpc(
+            "input.send",
+            {"kind": "key", "key": "a", "mode": "press"},
+            timeout=5.0,
+        )
+        assert press_a["active_actions"] == ["key:A"]
+
+        release_upper_a = await manager.rpc(
+            "input.send",
+            {"kind": "key", "key": "A", "mode": "release"},
+            timeout=5.0,
+        )
+        assert release_upper_a["active_actions"] == []
+
+        press_ctrl = await manager.rpc(
+            "input.send",
+            {"kind": "key", "key": "ctrl", "mode": "press"},
+            timeout=5.0,
+        )
+        assert press_ctrl["active_actions"] == ["key:Ctrl"]
+
+        release_control = await manager.rpc(
+            "input.send",
+            {"kind": "key", "key": "Control", "mode": "release"},
+            timeout=5.0,
+        )
+        assert release_control["active_actions"] == []
+
+        cancel_res = await manager.rpc("input.cancel_all", {}, timeout=5.0)
+        assert cancel_res["released"] == []
+    finally:
+        await manager.stop()
+        assert _wait_for_pid_exit(managed_pid, timeout=5.0)
+
+
+def test_time_controller_busy_and_cancel_during_capture_after(
+    godot_bin: Path,
+    repo_root: Path,
+    tmp_path: Path,
+) -> None:
+    harness = tmp_path / "time_controller_harness.gd"
+    harness.write_text(
+        "\n".join(
+            [
+                "extends SceneTree",
+                "",
+                'const TimeController := preload("res://addons/godot_livemcp/runtime/time_controller.gd")',
+                "",
+                "var _pending_cap_cb: Callable = Callable()",
+                "var _capture_calls: int = 0",
+                "var _owner: Node = null",
+                "var _ran: bool = false",
+                "",
+                "func _mock_capture(cb: Callable, _ov: Dictionary, _q: float) -> void:",
+                "\t_capture_calls += 1",
+                "\t_pending_cap_cb = cb",
+                "",
+                "func _check(cond: bool, msg: String) -> void:",
+                "\tif not cond:",
+                '\t\tprinterr("FAIL: " + msg)',
+                "\t\tquit(1)",
+                "",
+                "func _initialize() -> void:",
+                "\t_owner = Node.new()",
+                "\t_owner.process_mode = Node.PROCESS_MODE_ALWAYS",
+                "\troot.add_child(_owner)",
+                "",
+                "func _process(_delta: float) -> bool:",
+                "\tif _ran:",
+                "\t\treturn true",
+                "\t_ran = true",
+                "\tvar tc: TimeController = TimeController.new(_owner, _mock_capture)",
+                "",
+                "\t# Case 1: pause during capture_after readback + concurrent step_ticks rejection.",
+                "\tvar step1_calls: Array[Dictionary] = []",
+                '\ttc.execute({"command": "step_ticks", "ticks": 2, "capture_after": true}, func(ok: bool, payload: Dictionary) -> void:',
+                '\t\tstep1_calls.append({"ok": ok, "payload": payload})',
+                "\t)",
+                "\t_check(not paused, 'step_ticks should unpause')",
+                "\ttc.on_physics_tick()",
+                "\ttc.on_physics_tick()",
+                "\t_check(paused, 'step_ticks should re-pause after N ticks')",
+                "\t_check(_capture_calls == 1, 'capture should be called once')",
+                "\t_check(tc.is_stepping(), 'is_stepping should stay true while awaiting capture')",
+                "\t_check(step1_calls.is_empty(), 'step1 should await capture callback')",
+                "",
+                "\tvar step2_calls: Array[Dictionary] = []",
+                '\ttc.execute({"command": "step_ticks", "ticks": 2, "capture_after": true}, func(ok: bool, payload: Dictionary) -> void:',
+                '\t\tstep2_calls.append({"ok": ok, "payload": payload})',
+                "\t)",
+                "\t_check(step2_calls.size() == 1, 'concurrent step_ticks must respond immediately')",
+                "\t_check(not bool(step2_calls[0]['ok']), 'concurrent step_ticks must fail')",
+                "\t_check(int(step2_calls[0]['payload']['code']) == TimeController.ERR_TIME_BUSY, 'concurrent step_ticks must return ERR_TIME_BUSY')",
+                "\t_check(paused, 'concurrent step_ticks must not unpause during capture readback')",
+                "\t_check(_capture_calls == 1, 'concurrent step_ticks must not start a second capture')",
+                "",
+                "\tvar pause_calls: Array[Dictionary] = []",
+                '\ttc.execute({"command": "pause"}, func(ok: bool, payload: Dictionary) -> void:',
+                '\t\tpause_calls.append({"ok": ok, "payload": payload})',
+                "\t)",
+                "\t_check(pause_calls.size() == 1 and bool(pause_calls[0]['ok']), 'pause should succeed')",
+                "\t_check(step1_calls.size() == 1, 'pause during capture_after must flush awaiting step_ticks')",
+                "\t_check(not bool(step1_calls[0]['ok']), 'flushed step1 must fail')",
+                "\t_check(int(step1_calls[0]['payload']['code']) == TimeController.ERR_TIME_BUSY, 'flushed step1 must return ERR_TIME_BUSY')",
+                "\t_check(str(step1_calls[0]['payload']['data']['code']) == 'TIME_STEP_CANCELLED', 'flushed step1 must report TIME_STEP_CANCELLED')",
+                "\t_check(not tc.is_stepping(), 'is_stepping should clear after cancel')",
+                "\t_pending_cap_cb.call(true, {'frame_id': 99})",
+                "\t_check(step1_calls.size() == 1, 'late capture callback must be ignored')",
+                "",
+                "\t# Case 2: resume during capture_after readback.",
+                "\tvar step3_calls: Array[Dictionary] = []",
+                '\ttc.execute({"command": "step_ticks", "ticks": 1, "capture_after": true}, func(ok: bool, payload: Dictionary) -> void:',
+                '\t\tstep3_calls.append({"ok": ok, "payload": payload})',
+                "\t)",
+                "\ttc.on_physics_tick()",
+                "\t_check(paused and tc.is_stepping(), 'step3 awaiting capture while paused')",
+                "\tvar resume_calls: Array[Dictionary] = []",
+                '\ttc.execute({"command": "resume"}, func(ok: bool, payload: Dictionary) -> void:',
+                '\t\tresume_calls.append({"ok": ok, "payload": payload})',
+                "\t)",
+                "\t_check(resume_calls.size() == 1 and bool(resume_calls[0]['ok']), 'resume should succeed')",
+                "\t_check(not paused, 'resume should unpause')",
+                "\t_check(step3_calls.size() == 1 and not bool(step3_calls[0]['ok']), 'resume must flush awaiting step3')",
+                "\t_check(str(step3_calls[0]['payload']['data']['code']) == 'TIME_STEP_CANCELLED', 'step3 must report TIME_STEP_CANCELLED')",
+                "\t_pending_cap_cb.call(true, {'frame_id': 100})",
+                "\t_check(step3_calls.size() == 1, 'late capture callback after resume must be ignored')",
+                "",
+                "\t# Case 3: disconnect during capture_after drops silently.",
+                "\tvar step4_calls: Array[Dictionary] = []",
+                '\ttc.execute({"command": "step_ticks", "ticks": 1, "capture_after": true}, func(ok: bool, payload: Dictionary) -> void:',
+                '\t\tstep4_calls.append({"ok": ok, "payload": payload})',
+                "\t)",
+                "\ttc.on_physics_tick()",
+                "\t_check(paused and tc.is_stepping(), 'step4 awaiting capture')",
+                "\ttc.on_client_disconnected()",
+                "\t_check(paused, 'disconnect must leave tree paused')",
+                "\t_check(not tc.is_stepping(), 'disconnect must clear awaiting state')",
+                "\t_check(step4_calls.is_empty(), 'disconnect must drop callback silently')",
+                "\t_pending_cap_cb.call(true, {'frame_id': 101})",
+                "\t_check(step4_calls.is_empty(), 'late capture callback after disconnect must be ignored')",
+                "",
+                '\tprint("TIME_CONTROLLER_HARNESS_OK")',
+                "\tquit(0)",
+                "\treturn true",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [str(godot_bin), "--headless", "--path", str(repo_root), "--script", str(harness)],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    combined = f"{proc.stdout}\n{proc.stderr}"
+    assert proc.returncode == 0, f"TimeController harness failed:\n{combined}"
+    assert "TIME_CONTROLLER_HARNESS_OK" in proc.stdout, f"Missing OK marker:\n{combined}"
+    assert "FAIL:" not in combined, f"Harness assertion failed:\n{combined}"
+

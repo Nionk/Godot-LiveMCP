@@ -333,17 +333,17 @@ def create_mcp_server(
             TextContent(type="text", text=json.dumps(summary)),
         ]
 
-    @mcp.tool()
+    @mcp.tool(structured_output=False)
     async def godot_time_control(
         command: str,
         time_scale: float | None = None,
         ticks: int | None = None,
         capture_after: bool | None = None,
-    ) -> dict[str, Any]:
+    ) -> list[Any]:
         """Pause, resume, scale time, or deterministically step physics ticks."""
         blocked = pause_gate.check_mutating_allowed("godot_time_control")
         if blocked is not None:
-            return blocked
+            return [TextContent(type="text", text=json.dumps(blocked))]
 
         raw_params: dict[str, Any] = {
             "command": command,
@@ -355,6 +355,35 @@ def create_mcp_server(
         timeout = 15.0
         if ticks is not None and ticks > 0:
             timeout = max(timeout, (float(ticks) / 30.0) + 10.0)
-        return await session.rpc("time.control", params, timeout=timeout)
+        result = await session.rpc("time.control", params, timeout=timeout)
+
+        raw_frame = result.get("frame")
+        if isinstance(raw_frame, dict):
+            jpeg_b64 = raw_frame.get("jpeg_base64")
+            if isinstance(jpeg_b64, str) and jpeg_b64:
+                jpeg_bytes = base64.b64decode(jpeg_b64)
+                frame_meta_raw = raw_frame.get("meta")
+                meta_dict = frame_meta_raw if isinstance(frame_meta_raw, dict) else {}
+                frame_buffer.push(
+                    Gav1Frame(
+                        frame_id=int(raw_frame.get("frame_id", 0)),
+                        timestamp_ms=int(raw_frame.get("timestamp_ms", 0)),
+                        physics_tick=int(raw_frame.get("physics_tick", 0)),
+                        width=int(raw_frame.get("width", 0)),
+                        height=int(raw_frame.get("height", 0)),
+                        meta=meta_dict,
+                        jpeg_bytes=jpeg_bytes,
+                    )
+                )
+                frame_meta = {k: v for k, v in raw_frame.items() if k != "jpeg_base64"}
+                payload = {k: v for k, v in result.items() if k != "frame"}
+                payload["frame"] = frame_meta
+                payload["viewer_url"] = web_server.viewer_url
+                return [
+                    Image(data=jpeg_bytes, format="jpeg").to_image_content(),
+                    TextContent(type="text", text=json.dumps(payload)),
+                ]
+
+        return [TextContent(type="text", text=json.dumps(result))]
 
     return mcp

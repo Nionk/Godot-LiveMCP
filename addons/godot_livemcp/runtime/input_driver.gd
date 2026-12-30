@@ -70,10 +70,12 @@ func get_active_actions() -> Array[String]:
 	for action_name: Variant in action_keys:
 		active.append(str(action_name))
 
-	var key_names: Array = _held_keys.keys()
-	key_names.sort()
-	for key_name: Variant in key_names:
-		active.append("key:%s" % str(key_name))
+	var key_labels: Array[String] = []
+	for key_id: Variant in _held_keys.keys():
+		key_labels.append("key:%s" % str(_held_keys[key_id]))
+	key_labels.sort()
+	for key_label: String in key_labels:
+		active.append(key_label)
 
 	var btn_keys: Array = _held_mouse_buttons.keys()
 	btn_keys.sort()
@@ -125,12 +127,12 @@ func cancel_all(drop_callbacks: bool = false) -> Array[String]:
 		_inject_action(name_str, false, 0.0)
 		released.append(name_str)
 
-	var key_names: Array = _held_keys.keys().duplicate()
-	for key_name: Variant in key_names:
-		var key_str: String = str(key_name)
-		var kc: Key = int(_held_keys[key_name]) as Key
-		_inject_key(key_str, kc, false)
-		released.append("key:%s" % key_str)
+	var key_ids: Array = _held_keys.keys().duplicate()
+	for key_id_raw: Variant in key_ids:
+		var kc: Key = int(key_id_raw) as Key
+		var key_label: String = str(_held_keys[key_id_raw])
+		_inject_key(key_label, kc, false)
+		released.append("key:%s" % key_label)
 
 	var btn_keys: Array = _held_mouse_buttons.keys().duplicate()
 	for btn_raw: Variant in btn_keys:
@@ -686,12 +688,20 @@ func _inject_key(key_name: String, keycode: Key, pressed: bool) -> void:
 	ev.physical_keycode = keycode
 	ev.pressed = pressed
 	ev.echo = false
+	var key_id: int = int(keycode)
 	if pressed:
-		_held_keys[key_name] = keycode
+		_held_keys[key_id] = _canonical_key_label(keycode, key_name)
 	else:
-		_held_keys.erase(key_name)
+		_held_keys.erase(key_id)
 	Input.parse_input_event(ev)
 	Input.flush_buffered_events()
+
+
+static func _canonical_key_label(keycode: Key, fallback_name: String) -> String:
+	var os_name: String = OS.get_keycode_string(keycode).strip_edges()
+	if not os_name.is_empty():
+		return os_name
+	return fallback_name.strip_edges()
 
 
 func _ensure_mouse_entered() -> void:
