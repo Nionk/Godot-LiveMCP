@@ -88,7 +88,8 @@ var _fps_actual: float = 0.0
 
 var _frame_id_counter: int = 0
 var _stream_config_generation: int = 0
-var _async_generation: int = 0
+var _agent_rd_generation: int = 0
+var _stream_rd_generation: int = 0
 var _shutting_down: bool = false
 
 var _stream_job: EncodeJob = null
@@ -111,6 +112,7 @@ var _camera_2d: Camera2D = null
 
 var _agent_render_entry: Dictionary = {}
 var _agent_rd_in_flight: bool = false
+var _agent_rd_started_ms: int = 0
 
 var _stream_vp_armed: bool = false
 var _stream_vp_source: String = ""
@@ -121,6 +123,8 @@ var _stream_vp_armed_ms: int = 0
 var _stream_vp_config: Dictionary = {}
 var _stream_vp_pose: Dictionary = {}
 var _stream_rd_in_flight: bool = false
+var _stream_rd_started_ms: int = 0
+var _stream_rd_source: String = ""
 
 
 func _init(owner: Node, ws_server: WsServer) -> void:
@@ -302,7 +306,8 @@ func clear_peek() -> Dictionary:
 
 
 func on_client_disconnected() -> void:
-	_async_generation += 1
+	_agent_rd_generation += 1
+	_stream_rd_generation += 1
 	_stream_config_generation += 1
 	_stream_enabled = false
 	_peek_active = false
@@ -313,7 +318,10 @@ func on_client_disconnected() -> void:
 	_pending_captures.clear()
 	_agent_render_entry = {}
 	_agent_rd_in_flight = false
+	_agent_rd_started_ms = 0
 	_stream_rd_in_flight = false
+	_stream_rd_started_ms = 0
+	_stream_rd_source = ""
 	_disarm_stream_viewport()
 	_set_all_subviewports_disabled()
 
@@ -395,7 +403,8 @@ func poll() -> void:
 
 func shutdown() -> void:
 	_shutting_down = true
-	_async_generation += 1
+	_agent_rd_generation += 1
+	_stream_rd_generation += 1
 	_stream_config_generation += 1
 	_stream_enabled = false
 	_peek_active = false
@@ -405,7 +414,10 @@ func shutdown() -> void:
 	_pending_captures.clear()
 	_agent_render_entry = {}
 	_agent_rd_in_flight = false
+	_agent_rd_started_ms = 0
 	_stream_rd_in_flight = false
+	_stream_rd_started_ms = 0
+	_stream_rd_source = ""
 	_disarm_stream_viewport()
 
 	if _stream_job != null:
@@ -565,7 +577,20 @@ func _poll_agent_jobs() -> void:
 
 
 func _poll_agent_render(now_ms: int) -> void:
-	if _agent_render_entry.is_empty() or _agent_rd_in_flight:
+	if _agent_render_entry.is_empty():
+		return
+
+	if _agent_rd_in_flight:
+		var rd_started_ms: int = int(_agent_render_entry["started_ms"])
+		if (now_ms - _agent_rd_started_ms) >= CAPTURE_TIMEOUT_MS or (now_ms - rd_started_ms) >= CAPTURE_TIMEOUT_MS:
+			_agent_rd_generation += 1
+			_agent_rd_in_flight = false
+			_agent_rd_started_ms = 0
+			var timed_out_rd: Dictionary = _agent_render_entry
+			var rd_source: String = str(timed_out_rd.get("source", ""))
+			_agent_render_entry = {}
+			_restore_stream_viewport_after_agent(rd_source)
+			_fail_capture_entry(timed_out_rd, "CAPTURE_FAILED: Timed out waiting for async readback", _is_window_minimized())
 		return
 
 	var drawn_frames: int = Engine.get_frames_drawn()
@@ -637,7 +662,7 @@ func _poll_pending_captures(now_ms: int) -> void:
 						continue
 		else:
 			if _agent_render_entry.is_empty():
-				if _stream_rd_in_flight and _stream_vp_source == source:
+				if _stream_rd_in_flight and _stream_rd_source == source:
 					if elapsed_ms >= CAPTURE_TIMEOUT_MS:
 						_pending_captures.remove_at(i)
 						_fail_capture_entry(entry, "CAPTURE_FAILED: Timed out waiting for stream readback", minimized)
@@ -709,7 +734,19 @@ func _restore_stream_viewport_after_agent(agent_source: String) -> void:
 	_arm_stream_viewport(stream_cfg, stream_source, Time.get_ticks_msec())
 
 
+func _poll_stream_rd_timeout(now_ms: int) -> void:
+	if not _stream_rd_in_flight:
+		return
+	if (now_ms - _stream_rd_started_ms) >= CAPTURE_TIMEOUT_MS:
+		_stream_rd_generation += 1
+		_stream_rd_in_flight = false
+		_stream_rd_started_ms = 0
+		_stream_rd_source = ""
+		_disarm_stream_viewport()
+
+
 func _poll_stream_trigger(now_ms: int) -> void:
+	_poll_stream_rd_timeout(now_ms)
 	if not _stream_enabled:
 		return
 	if _stream_job != null or _stream_rd_in_flight:
@@ -958,18 +995,20 @@ func _try_start_rd_async_readback(
 	if bytes_per_pixel <= 0:
 		return false
 	var expected_bytes: int = width * height * bytes_per_pixel
-	var req_async_gen: int = _async_generation
 
 	if is_agent:
+		var req_agent_gen: int = _agent_rd_generation
 		_agent_rd_in_flight = true
+		_agent_rd_started_ms = Time.get_ticks_msec()
 		var agent_source: String = str(agent_entry.get("source", ""))
 		var err_a: Error = rd.texture_get_data_async(
 			rd_tex,
 			0,
 			func(raw_data: PackedByteArray) -> void:
-				if _shutting_down or req_async_gen != _async_generation:
+				if _shutting_down or req_agent_gen != _agent_rd_generation:
 					return
 				_agent_rd_in_flight = false
+				_agent_rd_started_ms = 0
 				_agent_render_entry = {}
 				_restore_stream_viewport_after_agent(agent_source)
 				if raw_data.size() != expected_bytes:
@@ -983,10 +1022,14 @@ func _try_start_rd_async_readback(
 		)
 		if err_a != OK:
 			_agent_rd_in_flight = false
+			_agent_rd_started_ms = 0
 			return false
 		return true
 
+	var req_stream_gen: int = _stream_rd_generation
 	_stream_rd_in_flight = true
+	_stream_rd_started_ms = Time.get_ticks_msec()
+	_stream_rd_source = _stream_vp_source
 	var armed_cfg: Dictionary = _stream_vp_config
 	var armed_pose: Dictionary = _stream_vp_pose
 	var armed_gen: int = _stream_vp_generation
@@ -995,9 +1038,11 @@ func _try_start_rd_async_readback(
 		rd_tex,
 		0,
 		func(raw_data: PackedByteArray) -> void:
-			if _shutting_down or req_async_gen != _async_generation:
+			if _shutting_down or req_stream_gen != _stream_rd_generation:
 				return
 			_stream_rd_in_flight = false
+			_stream_rd_started_ms = 0
+			_stream_rd_source = ""
 			_stream_vp_armed = false
 			if not _stream_enabled or armed_gen != _stream_config_generation:
 				return
@@ -1018,6 +1063,8 @@ func _try_start_rd_async_readback(
 	)
 	if err_s != OK:
 		_stream_rd_in_flight = false
+		_stream_rd_started_ms = 0
+		_stream_rd_source = ""
 		return false
 	return true
 

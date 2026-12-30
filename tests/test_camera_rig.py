@@ -514,3 +514,121 @@ async def test_mcp_set_view_and_look_view_override() -> None:
         )
     finally:
         await server.stop()
+
+
+async def test_pause_gate_peek_resets_on_connection_disconnect() -> None:
+    session = _RecordingSession()
+    frame_buffer = FrameRingBuffer()
+    pause_gate = PauseGate()
+    server = ViewerWebServer(ServerConfig(viewer_port=0), session, frame_buffer, pause_gate)  # type: ignore[arg-type]
+    await server.start()
+    base = f"http://127.0.0.1:{server.port}"
+    token = server.viewer_token
+    try:
+        async with aiohttp.ClientSession() as client:
+            async with client.ws_connect(
+                f"{base}/ws/viewer?token={token}",
+                headers={"Origin": base},
+            ) as ws:
+                ok_msg = await asyncio.wait_for(ws.receive_json(), timeout=2.0)
+                assert ok_msg["type"] == "auth_ok"
+                assert ok_msg["peek_active"] is False
+
+                await ws.send_json({"type": "camera_peek", "config": {"preset": "top"}})
+                peek_ev = await asyncio.wait_for(ws.receive_json(), timeout=2.0)
+                assert peek_ev["event"]["method"] == "event.viewer_status"
+                assert peek_ev["event"]["params"]["peek_active"] is True
+                assert pause_gate.peek_active is True
+
+                session.connected = False
+                server.broadcast_event(
+                    {"method": "event.connection_status", "params": {"status": "disconnected"}}
+                )
+                conn_ev = await asyncio.wait_for(ws.receive_json(), timeout=2.0)
+                assert conn_ev["event"]["method"] == "event.connection_status"
+                assert conn_ev["event"]["params"]["status"] == "disconnected"
+
+                status_ev = await asyncio.wait_for(ws.receive_json(), timeout=2.0)
+                assert status_ev["event"]["method"] == "event.viewer_status"
+                assert status_ev["event"]["params"]["peek_active"] is False
+                assert pause_gate.peek_active is False
+
+            # A newly connected viewer tab must see peek_active: False.
+            async with client.ws_connect(
+                f"{base}/ws/viewer?token={token}",
+                headers={"Origin": base},
+            ) as ws2:
+                ok_msg2 = await asyncio.wait_for(ws2.receive_json(), timeout=2.0)
+                assert ok_msg2["type"] == "auth_ok"
+                assert ok_msg2["peek_active"] is False
+    finally:
+        await server.stop()
+
+
+class _SlowOrderedSession(_RecordingSession):
+    def __init__(self) -> None:
+        super().__init__()
+        self.active_rpcs = 0
+        self.max_concurrent_rpcs = 0
+        self.call_order: list[str] = []
+
+    async def rpc(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        timeout: float = 10.0,
+    ) -> dict[str, Any]:
+        self.active_rpcs += 1
+        self.max_concurrent_rpcs = max(self.max_concurrent_rpcs, self.active_rpcs)
+        self.call_order.append(f"start:{method}")
+        self.rpc_calls.append((method, params))
+        try:
+            if method == "view.set_peek":
+                # Make set_peek slower than clear_peek so unserialized calls finish out of order.
+                await asyncio.sleep(0.08)
+                return {"peek_active": True, "human_peek_config": params or {}}
+            if method == "view.clear_peek":
+                await asyncio.sleep(0.01)
+                return {"peek_active": False}
+            return dict(self.next_result)
+        finally:
+            self.call_order.append(f"end:{method}")
+            self.active_rpcs -= 1
+
+
+async def test_camera_peek_and_return_to_agent_view_are_serialized() -> None:
+    session = _SlowOrderedSession()
+    frame_buffer = FrameRingBuffer()
+    pause_gate = PauseGate()
+    server = ViewerWebServer(ServerConfig(viewer_port=0), session, frame_buffer, pause_gate)  # type: ignore[arg-type]
+    await server.start()
+    base = f"http://127.0.0.1:{server.port}"
+    token = server.viewer_token
+    try:
+        async with aiohttp.ClientSession() as client:
+            async with client.ws_connect(
+                f"{base}/ws/viewer?token={token}",
+                headers={"Origin": base},
+            ) as ws:
+                ok_msg = await asyncio.wait_for(ws.receive_json(), timeout=2.0)
+                assert ok_msg["type"] == "auth_ok"
+
+                await ws.send_json({"type": "camera_peek", "config": {"preset": "top"}})
+                await ws.send_json({"type": "return_to_agent_view"})
+
+                ev1 = await asyncio.wait_for(ws.receive_json(), timeout=2.0)
+                ev2 = await asyncio.wait_for(ws.receive_json(), timeout=2.0)
+                assert ev1["event"]["method"] == "event.viewer_status"
+                assert ev2["event"]["method"] == "event.viewer_status"
+                assert ev1["event"]["params"]["peek_active"] is True
+                assert ev2["event"]["params"]["peek_active"] is False
+                assert pause_gate.peek_active is False
+                assert session.max_concurrent_rpcs == 1
+                assert session.call_order == [
+                    "start:view.set_peek",
+                    "end:view.set_peek",
+                    "start:view.clear_peek",
+                    "end:view.clear_peek",
+                ]
+    finally:
+        await server.stop()
