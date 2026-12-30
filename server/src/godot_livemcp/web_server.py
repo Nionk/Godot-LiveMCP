@@ -491,8 +491,60 @@ class ViewerWebServer:
             return
         if not isinstance(data, dict):
             return
-        if data.get("type") == "ping":
+        msg_type = data.get("type")
+        if msg_type == "ping":
             client.enqueue_text(json.dumps({"type": "pong"}))
+        elif msg_type == "camera_peek":
+            raw_cfg = data.get("config")
+            config = raw_cfg if isinstance(raw_cfg, dict) else {}
+            self._schedule_task(self._handle_camera_peek(client, config))
+        elif msg_type == "return_to_agent_view":
+            self._schedule_task(self._handle_return_to_agent_view(client))
+
+    async def _handle_camera_peek(
+        self,
+        client: _WsClientState,
+        config: dict[str, Any],
+    ) -> None:
+        if not self._session.is_connected:
+            client.enqueue_text(
+                json.dumps({"type": "error", "error": "Not connected to a Godot session"})
+            )
+            return
+        try:
+            result = await self._session.rpc("view.set_peek", config, timeout=5.0)
+        except (GodotClientError, GodotRpcError) as exc:
+            client.enqueue_text(json.dumps({"type": "error", "error": str(exc)}))
+            return
+        self._pause_gate.set_peek(True)
+        self.broadcast_event(
+            {
+                "method": "event.viewer_status",
+                "params": {
+                    "paused": self._pause_gate.paused,
+                    "peek_active": self._pause_gate.peek_active,
+                    "peek_config": result.get("human_peek_config"),
+                },
+            }
+        )
+
+    async def _handle_return_to_agent_view(self, client: _WsClientState) -> None:
+        if self._session.is_connected:
+            try:
+                await self._session.rpc("view.clear_peek", {}, timeout=5.0)
+            except (GodotClientError, GodotRpcError) as exc:
+                client.enqueue_text(json.dumps({"type": "error", "error": str(exc)}))
+                return
+        self._pause_gate.set_peek(False)
+        self.broadcast_event(
+            {
+                "method": "event.viewer_status",
+                "params": {
+                    "paused": self._pause_gate.paused,
+                    "peek_active": self._pause_gate.peek_active,
+                },
+            }
+        )
 
     async def _handle_snapshot(self, request: web.Request) -> web.StreamResponse:
         denied = self._validate_host_and_origin(request)

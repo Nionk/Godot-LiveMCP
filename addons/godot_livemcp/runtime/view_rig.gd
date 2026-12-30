@@ -5,6 +5,7 @@ const WsServer := preload("res://addons/godot_livemcp/runtime/ws_server.gd")
 
 const ERR_HEADLESS_RENDERING: int = -32020
 const ERR_CAPTURE_FAILED: int = -32021
+const ERR_INVALID_VIEW_CONFIG: int = -32022
 
 const DEFAULT_FPS: int = 15
 const MIN_FPS: int = 1
@@ -14,9 +15,38 @@ const MIN_JPEG_QUALITY: float = 0.3
 const MAX_JPEG_QUALITY: float = 0.95
 const MIN_CAPTURE_DIM: int = 160
 const MAX_CAPTURE_DIM: int = 1920
+const DEFAULT_DETACHED_WIDTH: int = 854
+const DEFAULT_DETACHED_HEIGHT: int = 480
 const MIN_WARMUP_FRAMES: int = 2
 const CAPTURE_TIMEOUT_MS: int = 5000
 const MINIMIZED_READBACK_DELAY_MS: int = 250
+const FORCE_DRAW_INTERVAL_MS: int = 66
+
+const CANVAS_LAYER_NOTE: String = "CanvasLayer overlays remain on main viewport"
+
+const ASPECT_PRESETS: Dictionary = {
+	"landscape_sd": Vector2i(640, 360),
+	"landscape_md": Vector2i(854, 480),
+	"landscape_hd": Vector2i(1280, 720),
+	"portrait_md": Vector2i(540, 960),
+	"portrait_hd": Vector2i(720, 1280),
+	"square": Vector2i(720, 720),
+}
+
+const ORBIT_PRESETS: Dictionary = {
+	"front": {"yaw_deg": 0.0, "pitch_deg": 10.0},
+	"back": {"yaw_deg": 180.0, "pitch_deg": 10.0},
+	"side_right": {"yaw_deg": 90.0, "pitch_deg": 10.0},
+	"side_left": {"yaw_deg": -90.0, "pitch_deg": 10.0},
+	"top": {"yaw_deg": 0.0, "pitch_deg": 89.5},
+	"three_quarter": {"yaw_deg": 35.0, "pitch_deg": 28.0},
+	"low_angle": {"yaw_deg": 25.0, "pitch_deg": -6.0},
+}
+
+const VALID_VIEW_SOURCES: PackedStringArray = ["main", "detached_3d", "detached_2d"]
+const VALID_CAMERA_MODES_3D: PackedStringArray = ["free_3d", "orbit_3d"]
+const VALID_CAMERA_MODES_2D: PackedStringArray = ["free_2d", "follow_2d"]
+const VALID_PROJECTIONS: PackedStringArray = ["perspective", "orthogonal"]
 
 const GAV1_MAGIC_G: int = 0x47
 const GAV1_MAGIC_A: int = 0x41
@@ -37,6 +67,7 @@ class EncodeJob extends RefCounted:
 	var frame_id: int = 0
 	var timestamp_ms: int = 0
 	var physics_tick: int = 0
+	var config_generation: int = 0
 	var meta: Dictionary = {}
 	var callback: Callable = Callable()
 
@@ -52,12 +83,44 @@ var _stream_interval_ms: float = 1000.0 / float(DEFAULT_FPS)
 var _next_stream_capture_ms: int = 0
 var _last_stream_drawn_frame: int = -1
 var _last_stream_sent_ms: int = 0
+var _last_force_draw_ms: int = 0
 var _fps_actual: float = 0.0
 
 var _frame_id_counter: int = 0
+var _stream_config_generation: int = 0
+var _async_generation: int = 0
+var _shutting_down: bool = false
+
 var _stream_job: EncodeJob = null
 var _agent_jobs: Array[EncodeJob] = []
 var _pending_captures: Array[Dictionary] = []
+
+var _agent_view_config: Dictionary = _make_default_config()
+var _human_peek_config: Dictionary = _make_default_config()
+var _peek_active: bool = false
+
+var _sub_viewport_3d: SubViewport = null
+var _camera_3d: Camera3D = null
+var _inherited_cull_mask: int = 0xFFFFF
+var _has_inherited_cull_mask: bool = false
+var _inherited_environment: Environment = null
+var _inherited_attributes: CameraAttributes = null
+
+var _sub_viewport_2d: SubViewport = null
+var _camera_2d: Camera2D = null
+
+var _agent_render_entry: Dictionary = {}
+var _agent_rd_in_flight: bool = false
+
+var _stream_vp_armed: bool = false
+var _stream_vp_source: String = ""
+var _stream_vp_size: Vector2i = Vector2i.ZERO
+var _stream_vp_wait_frame: int = 0
+var _stream_vp_generation: int = -1
+var _stream_vp_armed_ms: int = 0
+var _stream_vp_config: Dictionary = {}
+var _stream_vp_pose: Dictionary = {}
+var _stream_rd_in_flight: bool = false
 
 
 func _init(owner: Node, ws_server: WsServer) -> void:
@@ -73,12 +136,28 @@ func is_stream_enabled() -> bool:
 	return _stream_enabled
 
 
+func is_peek_active() -> bool:
+	return _peek_active
+
+
 func get_stream_fps() -> int:
 	return _stream_fps
 
 
 func get_stream_quality() -> float:
 	return _stream_quality
+
+
+func get_agent_view_config() -> Dictionary:
+	return _public_config(_agent_view_config)
+
+
+func get_human_peek_config() -> Dictionary:
+	return _public_config(_human_peek_config)
+
+
+func get_effective_stream_config() -> Dictionary:
+	return _public_config(_get_effective_stream_config_ref())
 
 
 func set_active_actions_provider(provider: Callable) -> void:
@@ -99,10 +178,148 @@ func set_stream_enabled(
 		_next_stream_capture_ms = 0
 		_fps_actual = 0.0
 		_last_stream_sent_ms = 0
+		_disarm_stream_viewport()
+		if _agent_render_entry.is_empty():
+			_set_all_subviewports_disabled()
 		return
 
 	_stream_enabled = true
 	_next_stream_capture_ms = 0
+	_last_stream_drawn_frame = -1
+
+
+func set_agent_view_config(partial: Dictionary) -> Dictionary:
+	var prev_source: String = str(_agent_view_config.get("view_source", "main"))
+	var merge_res: Dictionary = _merge_view_config(_agent_view_config, partial)
+	if not bool(merge_res.get("ok", false)):
+		return merge_res
+
+	var next_cfg: Dictionary = merge_res["config"] as Dictionary
+	var next_source: String = str(next_cfg.get("view_source", "main"))
+	var should_reset_3d: bool = bool(partial.get("reset", false)) or (
+		next_source == "detached_3d" and prev_source != "detached_3d"
+	)
+
+	_agent_view_config = next_cfg
+
+	if not _peek_active:
+		_stream_config_generation += 1
+		_disarm_stream_viewport()
+		_last_stream_drawn_frame = -1
+		_next_stream_capture_ms = 0
+		if next_source == "detached_3d":
+			if should_reset_3d:
+				_capture_main_camera_inheritance()
+			if _ensure_subviewport_3d(false) != null:
+				_apply_camera_3d_config(_agent_view_config, should_reset_3d)
+			if not _stream_enabled and _agent_render_entry.is_empty():
+				_disable_subviewport(_sub_viewport_3d)
+		elif next_source == "detached_2d":
+			if _ensure_subviewport_2d(false) != null:
+				_apply_camera_2d_config(_agent_view_config)
+			if not _stream_enabled and _agent_render_entry.is_empty():
+				_disable_subviewport(_sub_viewport_2d)
+		elif _agent_render_entry.is_empty():
+			_set_all_subviewports_disabled()
+	else:
+		# Human peek is active: only prepare inheritance metadata without altering the live stream SubViewport.
+		if next_source == "detached_3d":
+			if should_reset_3d:
+				_capture_main_camera_inheritance()
+			if _sub_viewport_3d == null and _ensure_subviewport_3d(false) != null:
+				_disable_subviewport(_sub_viewport_3d)
+		elif next_source == "detached_2d":
+			if _sub_viewport_2d == null and _ensure_subviewport_2d(false) != null:
+				_disable_subviewport(_sub_viewport_2d)
+
+	return _build_view_state_response(should_reset_3d)
+
+
+func set_peek_config(partial: Dictionary) -> Dictionary:
+	var base: Dictionary = _human_peek_config if _peek_active else _agent_view_config
+	var prev_source: String = str(base.get("view_source", "main"))
+	var merge_res: Dictionary = _merge_view_config(base, partial)
+	if not bool(merge_res.get("ok", false)):
+		return merge_res
+
+	var next_cfg: Dictionary = merge_res["config"] as Dictionary
+	var next_source: String = str(next_cfg.get("view_source", "main"))
+	var should_reset_3d: bool = bool(partial.get("reset", false)) or (
+		next_source == "detached_3d" and prev_source != "detached_3d"
+	)
+
+	_human_peek_config = next_cfg
+	_peek_active = true
+	_stream_config_generation += 1
+	_disarm_stream_viewport()
+	_last_stream_drawn_frame = -1
+	_next_stream_capture_ms = 0
+
+	if _agent_render_entry.is_empty():
+		if next_source == "detached_3d":
+			if should_reset_3d:
+				_capture_main_camera_inheritance()
+			if _ensure_subviewport_3d(false) != null:
+				_apply_camera_3d_config(_human_peek_config, should_reset_3d)
+			if not _stream_enabled:
+				_disable_subviewport(_sub_viewport_3d)
+		elif next_source == "detached_2d":
+			if _ensure_subviewport_2d(false) != null:
+				_apply_camera_2d_config(_human_peek_config)
+			if not _stream_enabled:
+				_disable_subviewport(_sub_viewport_2d)
+		else:
+			_set_all_subviewports_disabled()
+
+	return _build_view_state_response(should_reset_3d)
+
+
+func clear_peek() -> Dictionary:
+	_peek_active = false
+	_stream_config_generation += 1
+	_disarm_stream_viewport()
+	_last_stream_drawn_frame = -1
+	_next_stream_capture_ms = 0
+
+	var target_source: String = str(_agent_view_config.get("view_source", "main"))
+	if _agent_render_entry.is_empty():
+		if target_source == "detached_3d":
+			if _ensure_subviewport_3d(false) != null:
+				_apply_camera_3d_config(_agent_view_config, false)
+			if not _stream_enabled:
+				_disable_subviewport(_sub_viewport_3d)
+			_disable_subviewport(_sub_viewport_2d)
+		elif target_source == "detached_2d":
+			if _ensure_subviewport_2d(false) != null:
+				_apply_camera_2d_config(_agent_view_config)
+			if not _stream_enabled:
+				_disable_subviewport(_sub_viewport_2d)
+			_disable_subviewport(_sub_viewport_3d)
+		else:
+			_set_all_subviewports_disabled()
+
+	return _build_view_state_response(false)
+
+
+func on_client_disconnected() -> void:
+	_async_generation += 1
+	_stream_config_generation += 1
+	_stream_enabled = false
+	_peek_active = false
+	_next_stream_capture_ms = 0
+	_fps_actual = 0.0
+	_last_stream_sent_ms = 0
+	_last_stream_drawn_frame = -1
+	_pending_captures.clear()
+	_agent_render_entry = {}
+	_agent_rd_in_flight = false
+	_stream_rd_in_flight = false
+	_disarm_stream_viewport()
+	_set_all_subviewports_disabled()
+
+
+func disable_subviewports() -> void:
+	_set_all_subviewports_disabled()
 
 
 func capture_agent_frame(
@@ -130,17 +347,33 @@ func capture_agent_frame(
 		})
 		return
 
+	var capture_cfg: Dictionary = _agent_view_config.duplicate(true)
+	var reset_override: bool = false
+	if not view_override.is_empty():
+		var prev_source: String = str(capture_cfg.get("view_source", "main"))
+		var merge_res: Dictionary = _merge_view_config(capture_cfg, view_override)
+		if not bool(merge_res.get("ok", false)):
+			var err_obj: Dictionary = merge_res.get("error", {}) as Dictionary
+			callback.call(false, err_obj)
+			return
+		capture_cfg = merge_res["config"] as Dictionary
+		var next_source: String = str(capture_cfg.get("view_source", "main"))
+		reset_override = bool(view_override.get("reset", false)) or (
+			next_source == "detached_3d" and prev_source != "detached_3d"
+		)
+
 	var clamped_quality: float = clampf(jpeg_quality, MIN_JPEG_QUALITY, MAX_JPEG_QUALITY)
-	var target_size: Vector2i = _parse_target_size(view_override)
 	var current_drawn: int = Engine.get_frames_drawn()
-	var min_frame: int = maxi(MIN_WARMUP_FRAMES, current_drawn + 1)
+	var target_size: Vector2i = _parse_config_target_size(capture_cfg)
 
 	_pending_captures.append({
 		"callback": callback,
 		"quality": clamped_quality,
+		"config": capture_cfg,
+		"reset_3d": reset_override,
 		"target_width": target_size.x,
 		"target_height": target_size.y,
-		"min_frame": min_frame,
+		"min_frame": maxi(MIN_WARMUP_FRAMES, current_drawn + 1),
 		"started_ms": Time.get_ticks_msec(),
 	})
 
@@ -154,16 +387,26 @@ func poll() -> void:
 		_fail_all_pending_headless()
 		return
 
+	_maybe_force_draw_when_unfocused(now_ms)
+	_poll_agent_render(now_ms)
 	_poll_pending_captures(now_ms)
 	_poll_stream_trigger(now_ms)
 
 
 func shutdown() -> void:
+	_shutting_down = true
+	_async_generation += 1
+	_stream_config_generation += 1
 	_stream_enabled = false
+	_peek_active = false
 	_next_stream_capture_ms = 0
 	_fps_actual = 0.0
 	_last_stream_sent_ms = 0
 	_pending_captures.clear()
+	_agent_render_entry = {}
+	_agent_rd_in_flight = false
+	_stream_rd_in_flight = false
+	_disarm_stream_viewport()
 
 	if _stream_job != null:
 		if _stream_job.task_id >= 0:
@@ -174,6 +417,18 @@ func shutdown() -> void:
 		if job.task_id >= 0:
 			WorkerThreadPool.wait_for_task_completion(job.task_id)
 	_agent_jobs.clear()
+
+	if _sub_viewport_3d != null and is_instance_valid(_sub_viewport_3d):
+		_sub_viewport_3d.render_target_update_mode = SubViewport.UPDATE_DISABLED
+		_sub_viewport_3d.queue_free()
+	_sub_viewport_3d = null
+	_camera_3d = null
+
+	if _sub_viewport_2d != null and is_instance_valid(_sub_viewport_2d):
+		_sub_viewport_2d.render_target_update_mode = SubViewport.UPDATE_DISABLED
+		_sub_viewport_2d.queue_free()
+	_sub_viewport_2d = null
+	_camera_2d = null
 
 
 static func build_gav1_packet(
@@ -245,6 +500,8 @@ func _poll_stream_job(now_ms: int) -> void:
 
 	if not _stream_enabled or job.error_code != OK or job.result_buffer.is_empty():
 		return
+	if job.config_generation != _stream_config_generation:
+		return
 	if _ws_server == null or not _ws_server.can_send_frame():
 		return
 
@@ -307,84 +564,327 @@ func _poll_agent_jobs() -> void:
 		idx -= 1
 
 
+func _poll_agent_render(now_ms: int) -> void:
+	if _agent_render_entry.is_empty() or _agent_rd_in_flight:
+		return
+
+	var drawn_frames: int = Engine.get_frames_drawn()
+	var minimized: bool = _is_window_minimized()
+	var min_frame: int = int(_agent_render_entry["min_frame"])
+	var started_ms: int = int(_agent_render_entry["started_ms"])
+	var armed_ms: int = int(_agent_render_entry["armed_ms"])
+	var expected_size: Vector2i = _agent_render_entry["expected_size"] as Vector2i
+	var source: String = str(_agent_render_entry["source"])
+	var vp: SubViewport = _get_subviewport_for_source(source)
+
+	if vp == null or not is_instance_valid(vp):
+		var fail_entry: Dictionary = _agent_render_entry
+		_agent_render_entry = {}
+		_restore_stream_viewport_after_agent(source)
+		_fail_capture_entry(fail_entry, "CAPTURE_FAILED: Detached SubViewport became unavailable", minimized)
+		return
+
+	var ready_to_read: bool = drawn_frames >= min_frame or (
+		minimized and drawn_frames >= MIN_WARMUP_FRAMES and (now_ms - armed_ms) >= MINIMIZED_READBACK_DELAY_MS
+	)
+	if ready_to_read:
+		var entry: Dictionary = _agent_render_entry
+		if _try_start_rd_async_readback(vp, expected_size, true, entry):
+			return
+		var img: Image = _read_viewport_image(vp)
+		if img != null and not img.is_empty() and (
+			expected_size == Vector2i.ZERO or (img.get_width() == expected_size.x and img.get_height() == expected_size.y)
+		):
+			_agent_render_entry = {}
+			_restore_stream_viewport_after_agent(source)
+			_finish_agent_capture_with_image(entry, img)
+			return
+
+	if (now_ms - started_ms) >= CAPTURE_TIMEOUT_MS:
+		var timed_out: Dictionary = _agent_render_entry
+		_agent_render_entry = {}
+		_restore_stream_viewport_after_agent(source)
+		_fail_capture_entry(timed_out, "CAPTURE_FAILED: Timed out waiting for detached viewport frame", minimized)
+
+
 func _poll_pending_captures(now_ms: int) -> void:
 	if _pending_captures.is_empty():
 		return
 
 	var drawn_frames: int = Engine.get_frames_drawn()
 	var minimized: bool = _is_window_minimized()
-	var idx: int = _pending_captures.size() - 1
-	while idx >= 0:
-		var entry: Dictionary = _pending_captures[idx]
-		var min_frame: int = int(entry["min_frame"])
+	var i: int = 0
+	while i < _pending_captures.size():
+		var entry: Dictionary = _pending_captures[i]
 		var started_ms: int = int(entry["started_ms"])
 		var elapsed_ms: int = now_ms - started_ms
-		var ready_to_try: bool = drawn_frames >= min_frame or (
-			minimized and drawn_frames >= MIN_WARMUP_FRAMES and elapsed_ms >= MINIMIZED_READBACK_DELAY_MS
-		)
+		var cfg: Dictionary = entry["config"] as Dictionary
+		var source: String = str(cfg.get("view_source", "main"))
 
-		if ready_to_try:
-			var img: Image = _read_main_viewport_image()
-			if img != null and not img.is_empty():
-				_pending_captures.remove_at(idx)
-				var cb: Callable = entry["callback"] as Callable
-				var job: EncodeJob = _create_encode_job(
-					img,
-					float(entry["quality"]),
-					int(entry["target_width"]),
-					int(entry["target_height"]),
-					cb
-				)
-				if job != null:
-					_agent_jobs.append(job)
-				idx -= 1
+		if source == "main":
+			var min_frame: int = int(entry["min_frame"])
+			var ready_to_try: bool = drawn_frames >= min_frame or (
+				minimized and drawn_frames >= MIN_WARMUP_FRAMES and elapsed_ms >= MINIMIZED_READBACK_DELAY_MS
+			)
+			if ready_to_try:
+				var root_vp: Viewport = _get_root_viewport()
+				if root_vp != null:
+					var main_img: Image = _read_viewport_image(root_vp)
+					if main_img != null and not main_img.is_empty():
+						_pending_captures.remove_at(i)
+						entry["pose"] = _read_camera_pose_for_config(cfg)
+						_finish_agent_capture_with_image(entry, main_img)
+						continue
+		else:
+			if _agent_render_entry.is_empty():
+				if _stream_rd_in_flight and _stream_vp_source == source:
+					if elapsed_ms >= CAPTURE_TIMEOUT_MS:
+						_pending_captures.remove_at(i)
+						_fail_capture_entry(entry, "CAPTURE_FAILED: Timed out waiting for stream readback", minimized)
+						continue
+					i += 1
+					continue
+				_pending_captures.remove_at(i)
+				_arm_agent_detached_capture(entry, source, now_ms)
 				continue
 
 		if elapsed_ms >= CAPTURE_TIMEOUT_MS:
-			_pending_captures.remove_at(idx)
-			var fail_cb: Callable = entry["callback"] as Callable
-			if fail_cb.is_valid():
-				fail_cb.call(false, {
-					"code": ERR_CAPTURE_FAILED,
-					"message": "CAPTURE_FAILED: Timed out waiting for main viewport frame",
-					"data": {"code": "CAPTURE_FAILED", "window_minimized": minimized},
-				})
-		idx -= 1
+			_pending_captures.remove_at(i)
+			_fail_capture_entry(entry, "CAPTURE_FAILED: Timed out waiting for viewport frame", minimized)
+			continue
+		i += 1
+
+
+func _arm_agent_detached_capture(entry: Dictionary, source: String, now_ms: int) -> void:
+	var cfg: Dictionary = entry["config"] as Dictionary
+	var reset_3d: bool = bool(entry.get("reset_3d", false))
+	var target_size: Vector2i = _resolve_detached_size(cfg)
+
+	# Pause stream updates on this SubViewport while rendering off-stream for the agent.
+	if _stream_vp_source == source:
+		_disarm_stream_viewport()
+
+	var created: bool = false
+	var vp: SubViewport = null
+	if source == "detached_3d":
+		created = (_sub_viewport_3d == null or not is_instance_valid(_sub_viewport_3d))
+		if reset_3d or created:
+			_capture_main_camera_inheritance()
+		vp = _ensure_subviewport_3d(false)
+	else:
+		created = (_sub_viewport_2d == null or not is_instance_valid(_sub_viewport_2d))
+		vp = _ensure_subviewport_2d(false)
+
+	if vp == null:
+		_fail_capture_entry(entry, "CAPTURE_FAILED: Could not allocate detached SubViewport", _is_window_minimized())
+		return
+
+	var size_changed: bool = vp.size != target_size
+	if size_changed:
+		vp.size = target_size
+
+	if source == "detached_3d":
+		_apply_camera_3d_config(cfg, reset_3d or created)
+	else:
+		_apply_camera_2d_config(cfg)
+
+	vp.render_target_update_mode = SubViewport.UPDATE_ONCE
+	var warmup: int = 2 if (created or size_changed) else 1
+	entry["source"] = source
+	entry["expected_size"] = target_size
+	entry["armed_ms"] = now_ms
+	entry["min_frame"] = maxi(MIN_WARMUP_FRAMES, Engine.get_frames_drawn() + warmup)
+	entry["pose"] = _read_camera_pose_for_config(cfg)
+	entry["target_width"] = target_size.x
+	entry["target_height"] = target_size.y
+	_agent_render_entry = entry
+
+
+func _restore_stream_viewport_after_agent(agent_source: String) -> void:
+	var stream_cfg: Dictionary = _get_effective_stream_config_ref()
+	var stream_source: String = str(stream_cfg.get("view_source", "main"))
+	if not _stream_enabled or stream_source != agent_source:
+		_disable_subviewport(_get_subviewport_for_source(agent_source))
+		return
+	_arm_stream_viewport(stream_cfg, stream_source, Time.get_ticks_msec())
 
 
 func _poll_stream_trigger(now_ms: int) -> void:
 	if not _stream_enabled:
 		return
-	if _stream_job != null:
+	if _stream_job != null or _stream_rd_in_flight:
 		return
 	if _ws_server == null or not _ws_server.can_send_frame():
 		return
-	if _next_stream_capture_ms > 0 and now_ms < _next_stream_capture_ms:
+
+	var cfg: Dictionary = _get_effective_stream_config_ref()
+	var source: String = str(cfg.get("view_source", "main"))
+
+	if source == "main":
+		if _agent_render_entry.is_empty():
+			_set_all_subviewports_disabled()
+		if _next_stream_capture_ms > 0 and now_ms < _next_stream_capture_ms:
+			return
+		var drawn_frames: int = Engine.get_frames_drawn()
+		if drawn_frames < MIN_WARMUP_FRAMES:
+			return
+		if drawn_frames == _last_stream_drawn_frame and not _is_window_minimized():
+			return
+
+		var root_vp: Viewport = _get_root_viewport()
+		if root_vp == null:
+			return
+		var img: Image = _read_viewport_image(root_vp)
+		if img == null or img.is_empty():
+			return
+
+		var target_size: Vector2i = _parse_config_target_size(cfg)
+		var pose: Dictionary = _read_camera_pose_for_config(cfg)
+		_submit_stream_encode_job(img, cfg, pose, target_size, _stream_config_generation, now_ms, drawn_frames)
 		return
 
-	var drawn_frames: int = Engine.get_frames_drawn()
-	if drawn_frames < MIN_WARMUP_FRAMES:
-		return
-	if drawn_frames == _last_stream_drawn_frame and not _is_window_minimized():
+	# Detached 3D or 2D stream: never touch the SubViewport while an agent capture owns it.
+	if not _agent_render_entry.is_empty() and str(_agent_render_entry.get("source", "")) == source:
 		return
 
-	var img: Image = _read_main_viewport_image()
-	if img == null or img.is_empty():
+	if not _stream_vp_armed or _stream_vp_source != source or _stream_vp_generation != _stream_config_generation:
+		if _next_stream_capture_ms > 0 and now_ms < _next_stream_capture_ms:
+			return
+		_arm_stream_viewport(cfg, source, now_ms)
 		return
 
+	var vp: SubViewport = _get_subviewport_for_source(source)
+	if vp == null or not is_instance_valid(vp):
+		_disarm_stream_viewport()
+		return
+
+	var current_drawn: int = Engine.get_frames_drawn()
+	var minimized: bool = _is_window_minimized()
+	var ready_to_read: bool = current_drawn >= _stream_vp_wait_frame or (
+		minimized and current_drawn >= MIN_WARMUP_FRAMES and (now_ms - _stream_vp_armed_ms) >= MINIMIZED_READBACK_DELAY_MS
+	)
+	if not ready_to_read:
+		return
+
+	if _try_start_rd_async_readback(vp, _stream_vp_size, false, {}):
+		return
+
+	var vp_img: Image = _read_viewport_image(vp)
+	if vp_img == null or vp_img.is_empty():
+		return
+	if vp_img.get_width() != _stream_vp_size.x or vp_img.get_height() != _stream_vp_size.y:
+		return
+
+	var armed_cfg: Dictionary = _stream_vp_config
+	var armed_pose: Dictionary = _stream_vp_pose
+	var armed_gen: int = _stream_vp_generation
+	var armed_size: Vector2i = _stream_vp_size
+	_stream_vp_armed = false
+	_submit_stream_encode_job(vp_img, armed_cfg, armed_pose, armed_size, armed_gen, now_ms, current_drawn)
+
+
+func _arm_stream_viewport(cfg: Dictionary, source: String, now_ms: int) -> void:
+	var target_size: Vector2i = _resolve_detached_size(cfg)
+	var created: bool = false
+	var vp: SubViewport = null
+	if source == "detached_3d":
+		_disable_subviewport(_sub_viewport_2d)
+		created = (_sub_viewport_3d == null or not is_instance_valid(_sub_viewport_3d))
+		if created:
+			_capture_main_camera_inheritance()
+		vp = _ensure_subviewport_3d(false)
+	else:
+		_disable_subviewport(_sub_viewport_3d)
+		created = (_sub_viewport_2d == null or not is_instance_valid(_sub_viewport_2d))
+		vp = _ensure_subviewport_2d(false)
+
+	if vp == null:
+		return
+
+	var size_changed: bool = vp.size != target_size
+	if size_changed:
+		vp.size = target_size
+
+	if source == "detached_3d":
+		_apply_camera_3d_config(cfg, created)
+	else:
+		_apply_camera_2d_config(cfg)
+
+	vp.render_target_update_mode = SubViewport.UPDATE_ONCE
+	var warmup: int = 2 if (created or size_changed) else 1
+	_stream_vp_armed = true
+	_stream_vp_source = source
+	_stream_vp_size = target_size
+	_stream_vp_wait_frame = maxi(MIN_WARMUP_FRAMES, Engine.get_frames_drawn() + warmup)
+	_stream_vp_generation = _stream_config_generation
+	_stream_vp_armed_ms = now_ms
+	_stream_vp_config = cfg.duplicate(true)
+	_stream_vp_pose = _read_camera_pose_for_config(cfg)
+
+
+func _disarm_stream_viewport() -> void:
+	_stream_vp_armed = false
+	_stream_vp_source = ""
+	_stream_vp_size = Vector2i.ZERO
+	_stream_vp_wait_frame = 0
+	_stream_vp_generation = -1
+	_stream_vp_armed_ms = 0
+	_stream_vp_config = {}
+	_stream_vp_pose = {}
+
+
+func _submit_stream_encode_job(
+	img: Image,
+	cfg: Dictionary,
+	pose: Dictionary,
+	target_size: Vector2i,
+	config_generation: int,
+	now_ms: int,
+	drawn_frames: int
+) -> void:
 	var job: EncodeJob = _create_encode_job(
 		img,
 		_stream_quality,
-		0,
-		0,
+		target_size.x,
+		target_size.y,
+		cfg,
+		pose,
+		config_generation,
 		Callable()
 	)
 	if job == null:
 		return
-
 	_stream_job = job
 	_last_stream_drawn_frame = drawn_frames
 	_next_stream_capture_ms = now_ms + int(round(_stream_interval_ms))
+
+
+func _finish_agent_capture_with_image(entry: Dictionary, img: Image) -> void:
+	var cb: Callable = entry["callback"] as Callable
+	var cfg: Dictionary = entry["config"] as Dictionary
+	var pose: Dictionary = entry.get("pose", {}) as Dictionary
+	var job: EncodeJob = _create_encode_job(
+		img,
+		float(entry["quality"]),
+		int(entry["target_width"]),
+		int(entry["target_height"]),
+		cfg,
+		pose,
+		0,
+		cb
+	)
+	if job != null:
+		_agent_jobs.append(job)
+
+
+func _fail_capture_entry(entry: Dictionary, message: String, minimized: bool) -> void:
+	var fail_cb: Callable = entry.get("callback", Callable()) as Callable
+	if fail_cb.is_valid():
+		fail_cb.call(false, {
+			"code": ERR_CAPTURE_FAILED,
+			"message": message,
+			"data": {"code": "CAPTURE_FAILED", "window_minimized": minimized},
+		})
 
 
 func _create_encode_job(
@@ -392,6 +892,9 @@ func _create_encode_job(
 	quality: float,
 	target_width: int,
 	target_height: int,
+	cfg: Dictionary,
+	pose: Dictionary,
+	config_generation: int,
 	callback: Callable
 ) -> EncodeJob:
 	_frame_id_counter = (_frame_id_counter + 1) & 0xFFFFFFFF
@@ -403,8 +906,9 @@ func _create_encode_job(
 	job.frame_id = _frame_id_counter
 	job.timestamp_ms = SessionDiscovery.now_ms()
 	job.physics_tick = Engine.get_physics_frames()
+	job.config_generation = config_generation
 	job.callback = callback
-	job.meta = _build_meta(img.get_width(), img.get_height())
+	job.meta = _build_meta(img.get_width(), img.get_height(), cfg, pose)
 
 	var task_id: int = WorkerThreadPool.add_task(
 		_encode_job_worker.bind(job),
@@ -424,11 +928,130 @@ func _create_encode_job(
 	return job
 
 
-func _read_main_viewport_image() -> Image:
-	if _owner == null or not is_instance_valid(_owner):
-		return null
-	var viewport: Viewport = _owner.get_viewport()
-	if viewport == null:
+func _try_start_rd_async_readback(
+	vp: SubViewport,
+	expected_size: Vector2i,
+	is_agent: bool,
+	agent_entry: Dictionary
+) -> bool:
+	var rd: RenderingDevice = RenderingServer.get_rendering_device()
+	if rd == null:
+		return false
+
+	var tex_rid: RID = RenderingServer.viewport_get_texture(vp.get_viewport_rid())
+	if not tex_rid.is_valid():
+		return false
+	var rd_tex: RID = RenderingServer.texture_get_rd_texture(tex_rid)
+	if not rd_tex.is_valid():
+		return false
+	var rd_fmt: RDTextureFormat = rd.texture_get_format(rd_tex)
+	if rd_fmt == null:
+		return false
+	var img_fmt: Image.Format = _map_rd_format_to_image_format(rd_fmt.format)
+	if img_fmt == Image.FORMAT_MAX:
+		return false
+	var width: int = int(rd_fmt.width)
+	var height: int = int(rd_fmt.height)
+	if expected_size != Vector2i.ZERO and (width != expected_size.x or height != expected_size.y):
+		return false
+	var bytes_per_pixel: int = _bytes_per_pixel(img_fmt)
+	if bytes_per_pixel <= 0:
+		return false
+	var expected_bytes: int = width * height * bytes_per_pixel
+	var req_async_gen: int = _async_generation
+
+	if is_agent:
+		_agent_rd_in_flight = true
+		var agent_source: String = str(agent_entry.get("source", ""))
+		var err_a: Error = rd.texture_get_data_async(
+			rd_tex,
+			0,
+			func(raw_data: PackedByteArray) -> void:
+				if _shutting_down or req_async_gen != _async_generation:
+					return
+				_agent_rd_in_flight = false
+				_agent_render_entry = {}
+				_restore_stream_viewport_after_agent(agent_source)
+				if raw_data.size() != expected_bytes:
+					_fail_capture_entry(agent_entry, "CAPTURE_FAILED: Async readback size mismatch", _is_window_minimized())
+					return
+				var img_a: Image = Image.create_from_data(width, height, false, img_fmt, raw_data)
+				if img_a == null or img_a.is_empty():
+					_fail_capture_entry(agent_entry, "CAPTURE_FAILED: Async readback produced empty image", _is_window_minimized())
+					return
+				_finish_agent_capture_with_image(agent_entry, img_a)
+		)
+		if err_a != OK:
+			_agent_rd_in_flight = false
+			return false
+		return true
+
+	_stream_rd_in_flight = true
+	var armed_cfg: Dictionary = _stream_vp_config
+	var armed_pose: Dictionary = _stream_vp_pose
+	var armed_gen: int = _stream_vp_generation
+	var armed_size: Vector2i = _stream_vp_size
+	var err_s: Error = rd.texture_get_data_async(
+		rd_tex,
+		0,
+		func(raw_data: PackedByteArray) -> void:
+			if _shutting_down or req_async_gen != _async_generation:
+				return
+			_stream_rd_in_flight = false
+			_stream_vp_armed = false
+			if not _stream_enabled or armed_gen != _stream_config_generation:
+				return
+			if raw_data.size() != expected_bytes:
+				return
+			var img_s: Image = Image.create_from_data(width, height, false, img_fmt, raw_data)
+			if img_s == null or img_s.is_empty():
+				return
+			_submit_stream_encode_job(
+				img_s,
+				armed_cfg,
+				armed_pose,
+				armed_size,
+				armed_gen,
+				Time.get_ticks_msec(),
+				Engine.get_frames_drawn()
+			)
+	)
+	if err_s != OK:
+		_stream_rd_in_flight = false
+		return false
+	return true
+
+
+static func _map_rd_format_to_image_format(rd_format: RenderingDevice.DataFormat) -> Image.Format:
+	match rd_format:
+		RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM, RenderingDevice.DATA_FORMAT_R8G8B8A8_SRGB:
+			return Image.FORMAT_RGBA8
+		RenderingDevice.DATA_FORMAT_R8G8B8_UNORM, RenderingDevice.DATA_FORMAT_R8G8B8_SRGB:
+			return Image.FORMAT_RGB8
+		RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT:
+			return Image.FORMAT_RGBAH
+		RenderingDevice.DATA_FORMAT_R32G32B32A32_SFLOAT:
+			return Image.FORMAT_RGBAF
+		_:
+			return Image.FORMAT_MAX
+
+
+static func _bytes_per_pixel(img_format: Image.Format) -> int:
+	match img_format:
+		Image.FORMAT_RGB8:
+			return 3
+		Image.FORMAT_RGBA8:
+			return 4
+		Image.FORMAT_RGBAH:
+			return 8
+		Image.FORMAT_RGBAF:
+			return 16
+		_:
+			return 0
+
+
+func _read_viewport_image(viewport: Viewport) -> Image:
+	if viewport == null or not is_instance_valid(viewport):
 		return null
 	var tex: ViewportTexture = viewport.get_texture()
 	if tex == null:
@@ -436,7 +1059,309 @@ func _read_main_viewport_image() -> Image:
 	return tex.get_image()
 
 
-func _build_meta(width: int, height: int) -> Dictionary:
+func _maybe_force_draw_when_unfocused(now_ms: int) -> void:
+	if not _stream_enabled:
+		return
+	var enabled: bool = bool(ProjectSettings.get_setting("godot_livemcp/capture/force_draw_when_unfocused", false))
+	if not enabled:
+		return
+	if DisplayServer.window_can_draw():
+		return
+	if (now_ms - _last_force_draw_ms) < FORCE_DRAW_INTERVAL_MS:
+		return
+	_last_force_draw_ms = now_ms
+	if RenderingServer.has_changed():
+		RenderingServer.force_draw()
+
+
+func _get_root_viewport() -> Viewport:
+	if _owner == null or not is_instance_valid(_owner):
+		return null
+	var tree: SceneTree = _owner.get_tree()
+	if tree != null:
+		return tree.root
+	return _owner.get_viewport()
+
+
+func _get_main_camera_3d() -> Camera3D:
+	var root_vp: Viewport = _get_root_viewport()
+	if root_vp == null:
+		return null
+	return root_vp.get_camera_3d()
+
+
+func _capture_main_camera_inheritance() -> void:
+	var main_cam: Camera3D = _get_main_camera_3d()
+	if main_cam == null:
+		return
+	_inherited_cull_mask = main_cam.cull_mask
+	_has_inherited_cull_mask = true
+	_inherited_environment = main_cam.environment
+	_inherited_attributes = main_cam.attributes
+
+
+func _ensure_subviewport_3d(enable_once: bool) -> SubViewport:
+	if _sub_viewport_3d != null and is_instance_valid(_sub_viewport_3d):
+		if enable_once:
+			_sub_viewport_3d.render_target_update_mode = SubViewport.UPDATE_ONCE
+		return _sub_viewport_3d
+	if _owner == null or not is_instance_valid(_owner):
+		return null
+	var root_vp: Viewport = _get_root_viewport()
+	if root_vp == null:
+		return null
+
+	_capture_main_camera_inheritance()
+
+	var vp: SubViewport = SubViewport.new()
+	vp.name = "LiveMCPSubViewport3D"
+	vp.world_3d = root_vp.world_3d
+	vp.size = Vector2i(DEFAULT_DETACHED_WIDTH, DEFAULT_DETACHED_HEIGHT)
+	vp.handle_input_locally = false
+	vp.gui_disable_input = true
+	vp.audio_listener_enable_2d = false
+	vp.audio_listener_enable_3d = false
+	vp.render_target_update_mode = SubViewport.UPDATE_ONCE if enable_once else SubViewport.UPDATE_DISABLED
+	_owner.add_child(vp)
+
+	var cam: Camera3D = Camera3D.new()
+	cam.name = "LiveMCPDetachedCamera3D"
+	cam.current = true
+	if _has_inherited_cull_mask:
+		cam.cull_mask = _inherited_cull_mask
+	cam.environment = _inherited_environment
+	cam.attributes = _inherited_attributes
+	vp.add_child(cam)
+	cam.make_current()
+
+	_sub_viewport_3d = vp
+	_camera_3d = cam
+	return vp
+
+
+func _ensure_subviewport_2d(enable_once: bool) -> SubViewport:
+	if _sub_viewport_2d != null and is_instance_valid(_sub_viewport_2d):
+		if enable_once:
+			_sub_viewport_2d.render_target_update_mode = SubViewport.UPDATE_ONCE
+		return _sub_viewport_2d
+	if _owner == null or not is_instance_valid(_owner):
+		return null
+	var root_vp: Viewport = _get_root_viewport()
+	if root_vp == null:
+		return null
+
+	var vp: SubViewport = SubViewport.new()
+	vp.name = "LiveMCPSubViewport2D"
+	vp.world_2d = root_vp.world_2d
+	vp.disable_3d = true
+	vp.size = Vector2i(DEFAULT_DETACHED_WIDTH, DEFAULT_DETACHED_HEIGHT)
+	vp.handle_input_locally = false
+	vp.gui_disable_input = true
+	vp.audio_listener_enable_2d = false
+	vp.audio_listener_enable_3d = false
+	vp.render_target_update_mode = SubViewport.UPDATE_ONCE if enable_once else SubViewport.UPDATE_DISABLED
+	_owner.add_child(vp)
+
+	var cam: Camera2D = Camera2D.new()
+	cam.name = "LiveMCPDetachedCamera2D"
+	cam.enabled = true
+	cam.ignore_rotation = false
+	vp.add_child(cam)
+	cam.make_current()
+
+	_sub_viewport_2d = vp
+	_camera_2d = cam
+	return vp
+
+
+func _get_subviewport_for_source(source: String) -> SubViewport:
+	if source == "detached_3d":
+		return _sub_viewport_3d
+	if source == "detached_2d":
+		return _sub_viewport_2d
+	return null
+
+
+static func _disable_subviewport(vp: SubViewport) -> void:
+	if vp != null and is_instance_valid(vp):
+		vp.render_target_update_mode = SubViewport.UPDATE_DISABLED
+
+
+func _set_all_subviewports_disabled() -> void:
+	_disable_subviewport(_sub_viewport_3d)
+	_disable_subviewport(_sub_viewport_2d)
+
+
+func _apply_camera_3d_config(cfg: Dictionary, reset_inherited: bool) -> void:
+	if _camera_3d == null or not is_instance_valid(_camera_3d):
+		return
+
+	if reset_inherited:
+		_capture_main_camera_inheritance()
+		_camera_3d.environment = _inherited_environment
+		_camera_3d.attributes = _inherited_attributes
+		if _has_inherited_cull_mask:
+			_camera_3d.cull_mask = _inherited_cull_mask
+
+	var explicit_cull_mask: Variant = cfg.get("cull_mask", null)
+	if explicit_cull_mask != null:
+		_camera_3d.cull_mask = int(explicit_cull_mask)
+	elif _has_inherited_cull_mask:
+		_camera_3d.cull_mask = _inherited_cull_mask
+
+	var proj: String = str(cfg.get("projection", "perspective"))
+	if proj == "orthogonal":
+		_camera_3d.projection = Camera3D.PROJECTION_ORTHOGONAL
+		_camera_3d.size = maxf(0.1, float(cfg.get("ortho_size", 10.0)))
+	else:
+		_camera_3d.projection = Camera3D.PROJECTION_PERSPECTIVE
+		_camera_3d.fov = clampf(float(cfg.get("fov", 60.0)), 1.0, 179.0)
+
+	_camera_3d.near = maxf(0.001, float(cfg.get("near", 0.05)))
+	_camera_3d.far = maxf(_camera_3d.near + 0.1, float(cfg.get("far", 4000.0)))
+
+	var cam_mode: String = str(cfg.get("camera_mode", "orbit_3d"))
+	var offset_vec: Vector3 = _to_vector3(cfg.get("offset", null), Vector3.ZERO)
+
+	if cam_mode == "free_3d":
+		var pos_val: Variant = cfg.get("position", null)
+		if pos_val != null:
+			_camera_3d.global_position = _to_vector3(pos_val, _camera_3d.global_position)
+		else:
+			var main_cam: Camera3D = _get_main_camera_3d()
+			if main_cam != null and reset_inherited:
+				_camera_3d.global_position = main_cam.global_position
+				_camera_3d.global_rotation = main_cam.global_rotation
+
+		var look_val: Variant = cfg.get("look_at", null)
+		var rot_val: Variant = cfg.get("rotation_deg", null)
+		if look_val != null:
+			_safe_look_at(_camera_3d, _to_vector3(look_val, Vector3.ZERO) + offset_vec, 0.0)
+		elif rot_val != null:
+			_camera_3d.global_rotation_degrees = _to_vector3(rot_val, _camera_3d.global_rotation_degrees)
+	else:
+		var target_node: Node3D = _resolve_node_3d(cfg.get("target_path", null))
+		var target_anchor: Vector3 = Vector3.ZERO
+		if target_node != null:
+			target_anchor = target_node.global_position
+		elif cfg.get("target_pos", null) != null:
+			target_anchor = _to_vector3(cfg.get("target_pos", null), Vector3.ZERO)
+		var target_world: Vector3 = target_anchor + offset_vec
+
+		var yaw_deg: float = float(cfg.get("yaw_deg", 0.0))
+		if bool(cfg.get("follow_target_yaw", false)) and target_node != null:
+			yaw_deg += rad_to_deg(target_node.global_rotation.y)
+		var pitch_deg: float = clampf(float(cfg.get("pitch_deg", 10.0)), -90.0, 90.0)
+		var distance: float = maxf(0.1, float(cfg.get("distance", 6.0)))
+
+		var yaw_rad: float = deg_to_rad(yaw_deg)
+		var pitch_rad: float = deg_to_rad(pitch_deg)
+		var cos_pitch: float = cos(pitch_rad)
+		var rel: Vector3 = Vector3(
+			sin(yaw_rad) * cos_pitch,
+			sin(pitch_rad),
+			cos(yaw_rad) * cos_pitch
+		) * distance
+		_camera_3d.global_position = target_world + rel
+		_safe_look_at(_camera_3d, target_world, yaw_rad)
+
+	_camera_3d.make_current()
+
+
+func _apply_camera_2d_config(cfg: Dictionary) -> void:
+	if _camera_2d == null or not is_instance_valid(_camera_2d):
+		return
+
+	var cam_mode: String = str(cfg.get("camera_mode", "free_2d"))
+	var offset_vec: Vector2 = _to_vector2(cfg.get("offset", null), Vector2.ZERO)
+
+	if cam_mode == "follow_2d":
+		var target_node: Node2D = _resolve_node_2d(cfg.get("target_path", null))
+		var anchor: Vector2 = Vector2.ZERO
+		if target_node != null:
+			anchor = target_node.global_position
+		elif cfg.get("target_pos", null) != null:
+			anchor = _to_vector2(cfg.get("target_pos", null), Vector2.ZERO)
+		elif cfg.get("position", null) != null:
+			anchor = _to_vector2(cfg.get("position", null), Vector2.ZERO)
+		_camera_2d.global_position = anchor + offset_vec
+	else:
+		var pos_val: Variant = cfg.get("position", null)
+		if pos_val != null:
+			_camera_2d.global_position = _to_vector2(pos_val, Vector2.ZERO) + offset_vec
+		elif cfg.get("target_pos", null) != null:
+			_camera_2d.global_position = _to_vector2(cfg.get("target_pos", null), Vector2.ZERO) + offset_vec
+		else:
+			var root_vp: Viewport = _get_root_viewport()
+			var main_cam2d: Camera2D = root_vp.get_camera_2d() if root_vp != null else null
+			if main_cam2d != null:
+				_camera_2d.global_position = main_cam2d.global_position + offset_vec
+
+	var zoom_vec: Vector2 = _to_zoom_vector(cfg.get("zoom", 1.0))
+	_camera_2d.zoom = zoom_vec
+
+	var rot_val: Variant = cfg.get("rotation_deg", null)
+	if rot_val is int or rot_val is float:
+		_camera_2d.global_rotation_degrees = float(rot_val)
+	elif rot_val is Array and not (rot_val as Array).is_empty():
+		var rot_arr: Array = rot_val as Array
+		_camera_2d.global_rotation_degrees = float(rot_arr[0])
+	else:
+		_camera_2d.global_rotation_degrees = 0.0
+
+	_camera_2d.enabled = true
+	_camera_2d.ignore_rotation = false
+	_camera_2d.make_current()
+
+
+func _resolve_node_3d(raw_path: Variant) -> Node3D:
+	var node: Node = _resolve_node(raw_path)
+	if node is Node3D:
+		return node as Node3D
+	return null
+
+
+func _resolve_node_2d(raw_path: Variant) -> Node2D:
+	var node: Node = _resolve_node(raw_path)
+	if node is Node2D:
+		return node as Node2D
+	return null
+
+
+func _resolve_node(raw_path: Variant) -> Node:
+	if not (raw_path is String):
+		return null
+	var path_str: String = (raw_path as String).strip_edges()
+	if path_str.is_empty():
+		return null
+	var root_vp: Viewport = _get_root_viewport()
+	if root_vp == null:
+		return null
+	var node_path: NodePath = NodePath(path_str)
+	if root_vp.has_node(node_path):
+		return root_vp.get_node(node_path)
+	var tree: SceneTree = _owner.get_tree() if (_owner != null and is_instance_valid(_owner)) else null
+	if tree != null and tree.current_scene != null and tree.current_scene.has_node(node_path):
+		return tree.current_scene.get_node(node_path)
+	return null
+
+
+static func _safe_look_at(cam: Camera3D, target: Vector3, fallback_yaw_rad: float = 0.0) -> void:
+	var to_target: Vector3 = target - cam.global_position
+	if to_target.length_squared() < 0.000001:
+		return
+	var dir: Vector3 = to_target.normalized()
+	var up: Vector3 = Vector3.UP
+	if absf(dir.dot(Vector3.UP)) > 0.99:
+		up = Vector3(-sin(fallback_yaw_rad), 0.0, -cos(fallback_yaw_rad))
+		if up.length_squared() < 0.000001:
+			up = Vector3.FORWARD
+		else:
+			up = up.normalized()
+	cam.look_at(target, up)
+
+
+func _build_meta(width: int, height: int, cfg: Dictionary, camera_pose: Dictionary) -> Dictionary:
 	var paused: bool = false
 	if _owner != null and is_instance_valid(_owner):
 		var tree: SceneTree = _owner.get_tree()
@@ -450,49 +1375,121 @@ func _build_meta(width: int, height: int) -> Dictionary:
 			for item: Variant in supplied as Array:
 				active_actions.append(str(item))
 
-	return {
-		"view_source": "main",
-		"camera_mode": "game_camera",
-		"preset": null,
+	var view_source: String = str(cfg.get("view_source", "main"))
+	var meta: Dictionary = {
+		"view_source": view_source,
+		"camera_mode": str(cfg.get("camera_mode", "game_camera")),
+		"preset": cfg.get("preset", null),
+		"aspect_preset": cfg.get("aspect_preset", null),
 		"width": width,
 		"height": height,
 		"fps_actual": snappedf(_fps_actual, 0.1) if _stream_enabled else 0.0,
 		"paused": paused,
 		"time_scale": Engine.time_scale,
 		"active_actions": active_actions,
-		"camera_pose": _read_active_camera_pose(),
+		"camera_pose": camera_pose,
 		"window_minimized": _is_window_minimized(),
+		"peek_active": _peek_active,
+	}
+	if view_source == "detached_2d":
+		meta["canvas_layer_note"] = CANVAS_LAYER_NOTE
+	return meta
+
+
+func _read_camera_pose_for_config(cfg: Dictionary) -> Dictionary:
+	var source: String = str(cfg.get("view_source", "main"))
+	if source == "detached_3d" and _camera_3d != null and is_instance_valid(_camera_3d):
+		return _read_camera_3d_pose(_camera_3d, true)
+	if source == "detached_2d" and _camera_2d != null and is_instance_valid(_camera_2d):
+		return _read_camera_2d_pose(_camera_2d)
+
+	var root_vp: Viewport = _get_root_viewport()
+	if root_vp == null:
+		return {}
+	var cam3d: Camera3D = root_vp.get_camera_3d()
+	if cam3d != null:
+		return _read_camera_3d_pose(cam3d, false)
+	var cam2d: Camera2D = root_vp.get_camera_2d()
+	if cam2d != null:
+		return _read_camera_2d_pose(cam2d)
+	return {}
+
+
+func _read_camera_3d_pose(cam3d: Camera3D, include_inheritance: bool) -> Dictionary:
+	var pos3: Vector3 = cam3d.global_position
+	var rot3: Vector3 = cam3d.global_rotation_degrees
+	var proj_name: String = "orthogonal" if cam3d.projection == Camera3D.PROJECTION_ORTHOGONAL else "perspective"
+	var pose: Dictionary = {
+		"position": [pos3.x, pos3.y, pos3.z],
+		"rotation_deg": [rot3.x, rot3.y, rot3.z],
+		"projection": proj_name,
+		"fov": cam3d.fov,
+		"ortho_size": cam3d.size,
+		"near": cam3d.near,
+		"far": cam3d.far,
+		"cull_mask": cam3d.cull_mask,
+		"has_environment": cam3d.environment != null,
+		"has_attributes": cam3d.attributes != null,
+	}
+	if include_inheritance:
+		var main_cam: Camera3D = _get_main_camera_3d()
+		pose["cull_mask_matched"] = main_cam != null and cam3d.cull_mask == main_cam.cull_mask
+		pose["environment_matched"] = main_cam != null and cam3d.environment == main_cam.environment
+		pose["attributes_matched"] = main_cam != null and cam3d.attributes == main_cam.attributes
+	return pose
+
+
+static func _read_camera_2d_pose(cam2d: Camera2D) -> Dictionary:
+	var pos2: Vector2 = cam2d.global_position
+	var zoom2: Vector2 = cam2d.zoom
+	return {
+		"position": [pos2.x, pos2.y],
+		"rotation_deg": rad_to_deg(cam2d.global_rotation),
+		"zoom": [zoom2.x, zoom2.y],
 	}
 
 
-func _read_active_camera_pose() -> Dictionary:
-	if _owner == null or not is_instance_valid(_owner):
-		return {}
-	var viewport: Viewport = _owner.get_viewport()
-	if viewport == null:
-		return {}
-
-	var cam3d: Camera3D = viewport.get_camera_3d()
-	if cam3d != null:
-		var pos3: Vector3 = cam3d.global_position
-		var rot3: Vector3 = cam3d.global_rotation_degrees
+func _build_camera_inheritance_report() -> Dictionary:
+	var main_cam: Camera3D = _get_main_camera_3d()
+	if _camera_3d == null or not is_instance_valid(_camera_3d):
 		return {
-			"position": [pos3.x, pos3.y, pos3.z],
-			"rotation_deg": [rot3.x, rot3.y, rot3.z],
-			"fov": cam3d.fov,
+			"available": false,
+			"cull_mask": _inherited_cull_mask if _has_inherited_cull_mask else (main_cam.cull_mask if main_cam != null else 0),
+			"has_environment": _inherited_environment != null,
+			"has_attributes": _inherited_attributes != null,
+			"cull_mask_matched": main_cam != null and _has_inherited_cull_mask and _inherited_cull_mask == main_cam.cull_mask,
+			"environment_matched": main_cam != null and _inherited_environment == main_cam.environment,
+			"attributes_matched": main_cam != null and _inherited_attributes == main_cam.attributes,
 		}
+	return {
+		"available": true,
+		"cull_mask": _camera_3d.cull_mask,
+		"has_environment": _camera_3d.environment != null,
+		"has_attributes": _camera_3d.attributes != null,
+		"cull_mask_matched": main_cam != null and _camera_3d.cull_mask == main_cam.cull_mask,
+		"environment_matched": main_cam != null and _camera_3d.environment == main_cam.environment,
+		"attributes_matched": main_cam != null and _camera_3d.attributes == main_cam.attributes,
+	}
 
-	var cam2d: Camera2D = viewport.get_camera_2d()
-	if cam2d != null:
-		var pos2: Vector2 = cam2d.global_position
-		var zoom2: Vector2 = cam2d.zoom
-		return {
-			"position": [pos2.x, pos2.y],
-			"rotation_deg": rad_to_deg(cam2d.global_rotation),
-			"zoom": [zoom2.x, zoom2.y],
-		}
 
-	return {}
+func _build_view_state_response(_reset_occurred: bool) -> Dictionary:
+	var effective_ref: Dictionary = _get_effective_stream_config_ref()
+	var resp: Dictionary = {
+		"ok": true,
+		"peek_active": _peek_active,
+		"agent_view_config": _public_config(_agent_view_config),
+		"human_peek_config": _public_config(_human_peek_config),
+		"effective_config": _public_config(effective_ref),
+	}
+	if str(effective_ref.get("view_source", "main")) == "detached_3d" or str(_agent_view_config.get("view_source", "main")) == "detached_3d":
+		resp["camera_inheritance"] = _build_camera_inheritance_report()
+	if str(effective_ref.get("view_source", "main")) == "detached_2d":
+		resp["canvas_layer_note"] = CANVAS_LAYER_NOTE
+	return resp
+
+
+func _get_effective_stream_config_ref() -> Dictionary:
+	return _human_peek_config if _peek_active else _agent_view_config
 
 
 func _is_window_minimized() -> bool:
@@ -516,13 +1513,252 @@ func _fail_all_pending_headless() -> void:
 			})
 
 
-static func _parse_target_size(view_override: Dictionary) -> Vector2i:
-	var raw_w: Variant = view_override.get("width", null)
-	var raw_h: Variant = view_override.get("height", null)
-	var w_ok: bool = raw_w is int or raw_w is float
-	var h_ok: bool = raw_h is int or raw_h is float
-	if not w_ok or not h_ok:
+static func _make_default_config() -> Dictionary:
+	return {
+		"view_source": "main",
+		"camera_mode": "game_camera",
+		"preset": null,
+		"target_path": null,
+		"target_pos": null,
+		"position": null,
+		"rotation_deg": null,
+		"look_at": null,
+		"yaw_deg": 0.0,
+		"pitch_deg": 10.0,
+		"distance": 6.0,
+		"offset": [0.0, 0.0, 0.0],
+		"follow_target_yaw": false,
+		"projection": "perspective",
+		"fov": 60.0,
+		"ortho_size": 10.0,
+		"near": 0.05,
+		"far": 4000.0,
+		"cull_mask": null,
+		"zoom": 1.0,
+		"aspect_preset": null,
+		"width": null,
+		"height": null,
+	}
+
+
+static func _public_config(cfg: Dictionary) -> Dictionary:
+	return cfg.duplicate(true)
+
+
+static func _make_invalid_config_error(message: String) -> Dictionary:
+	return {
+		"ok": false,
+		"error": {
+			"code": ERR_INVALID_VIEW_CONFIG,
+			"message": "INVALID_VIEW_CONFIG: %s" % message,
+			"data": {"code": "INVALID_VIEW_CONFIG"},
+		},
+	}
+
+
+static func _merge_view_config(base: Dictionary, partial: Dictionary) -> Dictionary:
+	var next: Dictionary = base.duplicate(true)
+	if bool(partial.get("reset", false)):
+		next = _make_default_config()
+
+	var source: String = str(next.get("view_source", "main"))
+	if partial.has("view_source") and partial["view_source"] != null:
+		var raw_source: Variant = partial["view_source"]
+		if not (raw_source is String) or not VALID_VIEW_SOURCES.has(raw_source as String):
+			return _make_invalid_config_error("Invalid view_source: %s" % str(raw_source))
+		source = raw_source as String
+		next["view_source"] = source
+
+	var explicit_mode: bool = partial.has("camera_mode") and partial["camera_mode"] != null
+	if source == "main":
+		if explicit_mode and str(partial["camera_mode"]) != "game_camera":
+			return _make_invalid_config_error("camera_mode must be 'game_camera' when view_source is 'main'")
+		next["camera_mode"] = "game_camera"
+		next["preset"] = null
+	elif source == "detached_3d":
+		if explicit_mode:
+			var raw_mode3: Variant = partial["camera_mode"]
+			if not (raw_mode3 is String) or not VALID_CAMERA_MODES_3D.has(raw_mode3 as String):
+				return _make_invalid_config_error("Invalid 3D camera_mode: %s" % str(raw_mode3))
+			next["camera_mode"] = raw_mode3 as String
+		elif not VALID_CAMERA_MODES_3D.has(str(next.get("camera_mode", ""))):
+			if partial.get("preset", null) != null or partial.get("target_path", null) != null or partial.get("target_pos", null) != null:
+				next["camera_mode"] = "orbit_3d"
+			else:
+				next["camera_mode"] = "free_3d"
+	else:
+		if explicit_mode:
+			var raw_mode2: Variant = partial["camera_mode"]
+			if not (raw_mode2 is String) or not VALID_CAMERA_MODES_2D.has(raw_mode2 as String):
+				return _make_invalid_config_error("Invalid 2D camera_mode: %s" % str(raw_mode2))
+			next["camera_mode"] = raw_mode2 as String
+		elif not VALID_CAMERA_MODES_2D.has(str(next.get("camera_mode", ""))):
+			if partial.get("target_path", null) != null:
+				next["camera_mode"] = "follow_2d"
+			else:
+				next["camera_mode"] = "free_2d"
+
+	if partial.has("preset"):
+		var raw_preset: Variant = partial["preset"]
+		if raw_preset == null:
+			next["preset"] = null
+		elif not (raw_preset is String) or not ORBIT_PRESETS.has(raw_preset as String):
+			return _make_invalid_config_error("Invalid orbit preset: %s" % str(raw_preset))
+		else:
+			var preset_name: String = raw_preset as String
+			next["preset"] = preset_name
+			var preset_vals: Dictionary = ORBIT_PRESETS[preset_name] as Dictionary
+			if not partial.has("yaw_deg") or partial["yaw_deg"] == null:
+				next["yaw_deg"] = float(preset_vals["yaw_deg"])
+			if not partial.has("pitch_deg") or partial["pitch_deg"] == null:
+				next["pitch_deg"] = float(preset_vals["pitch_deg"])
+			if source == "detached_3d" and not explicit_mode:
+				next["camera_mode"] = "orbit_3d"
+
+	if partial.has("target_path"):
+		next["target_path"] = partial["target_path"] if (partial["target_path"] is String) else null
+	if partial.has("target_pos"):
+		next["target_pos"] = partial["target_pos"]
+	if partial.has("position"):
+		next["position"] = partial["position"]
+
+	var has_rot: bool = partial.has("rotation_deg")
+	var has_look: bool = partial.has("look_at")
+	if has_rot:
+		next["rotation_deg"] = partial["rotation_deg"]
+		if partial["rotation_deg"] != null and not has_look:
+			next["look_at"] = null
+	if has_look:
+		next["look_at"] = partial["look_at"]
+		if partial["look_at"] != null and not has_rot:
+			next["rotation_deg"] = null
+
+	if partial.has("yaw_deg") and _is_number(partial["yaw_deg"]):
+		next["yaw_deg"] = float(partial["yaw_deg"])
+		if not partial.has("preset"):
+			next["preset"] = null
+	if partial.has("pitch_deg") and _is_number(partial["pitch_deg"]):
+		next["pitch_deg"] = clampf(float(partial["pitch_deg"]), -90.0, 90.0)
+		if not partial.has("preset"):
+			next["preset"] = null
+	if partial.has("distance") and _is_number(partial["distance"]):
+		next["distance"] = maxf(0.1, float(partial["distance"]))
+	if partial.has("offset"):
+		next["offset"] = partial["offset"]
+	if partial.has("follow_target_yaw") and partial["follow_target_yaw"] is bool:
+		next["follow_target_yaw"] = partial["follow_target_yaw"] as bool
+
+	if partial.has("projection") and partial["projection"] != null:
+		var raw_proj: Variant = partial["projection"]
+		if not (raw_proj is String) or not VALID_PROJECTIONS.has(raw_proj as String):
+			return _make_invalid_config_error("Invalid projection: %s" % str(raw_proj))
+		next["projection"] = raw_proj as String
+
+	if partial.has("fov") and _is_number(partial["fov"]):
+		next["fov"] = clampf(float(partial["fov"]), 1.0, 179.0)
+	if partial.has("ortho_size") and _is_number(partial["ortho_size"]):
+		next["ortho_size"] = maxf(0.1, float(partial["ortho_size"]))
+	elif partial.has("size") and _is_number(partial["size"]):
+		next["ortho_size"] = maxf(0.1, float(partial["size"]))
+	if partial.has("near") and _is_number(partial["near"]):
+		next["near"] = maxf(0.001, float(partial["near"]))
+	if partial.has("far") and _is_number(partial["far"]):
+		next["far"] = maxf(float(next["near"]) + 0.1, float(partial["far"]))
+
+	if partial.has("cull_mask"):
+		var raw_mask: Variant = partial["cull_mask"]
+		if raw_mask == null:
+			next["cull_mask"] = null
+		elif _is_number(raw_mask):
+			next["cull_mask"] = int(raw_mask)
+		else:
+			return _make_invalid_config_error("cull_mask must be an integer or null")
+
+	if partial.has("zoom") and partial["zoom"] != null:
+		next["zoom"] = partial["zoom"]
+
+	var has_explicit_w: bool = partial.has("width") and _is_number(partial["width"])
+	var has_explicit_h: bool = partial.has("height") and _is_number(partial["height"])
+
+	if partial.has("aspect_preset"):
+		var raw_ap: Variant = partial["aspect_preset"]
+		if raw_ap == null:
+			next["aspect_preset"] = null
+		elif not (raw_ap is String) or not ASPECT_PRESETS.has(raw_ap as String):
+			return _make_invalid_config_error("Invalid aspect_preset: %s" % str(raw_ap))
+		else:
+			var ap_name: String = raw_ap as String
+			var ap_size: Vector2i = ASPECT_PRESETS[ap_name] as Vector2i
+			next["aspect_preset"] = ap_name
+			if not has_explicit_w:
+				next["width"] = ap_size.x
+			if not has_explicit_h:
+				next["height"] = ap_size.y
+
+	if has_explicit_w:
+		next["width"] = clampi(int(partial["width"]), MIN_CAPTURE_DIM, MAX_CAPTURE_DIM)
+		if not partial.has("aspect_preset"):
+			next["aspect_preset"] = null
+	if has_explicit_h:
+		next["height"] = clampi(int(partial["height"]), MIN_CAPTURE_DIM, MAX_CAPTURE_DIM)
+		if not partial.has("aspect_preset"):
+			next["aspect_preset"] = null
+
+	if partial.has("width") and partial["width"] == null and not partial.has("aspect_preset"):
+		next["width"] = null
+	if partial.has("height") and partial["height"] == null and not partial.has("aspect_preset"):
+		next["height"] = null
+
+	return {"ok": true, "config": next}
+
+
+static func _parse_config_target_size(cfg: Dictionary) -> Vector2i:
+	var raw_w: Variant = cfg.get("width", null)
+	var raw_h: Variant = cfg.get("height", null)
+	if not _is_number(raw_w) or not _is_number(raw_h):
 		return Vector2i.ZERO
-	var width: int = clampi(int(raw_w), MIN_CAPTURE_DIM, MAX_CAPTURE_DIM)
-	var height: int = clampi(int(raw_h), MIN_CAPTURE_DIM, MAX_CAPTURE_DIM)
-	return Vector2i(width, height)
+	return Vector2i(
+		clampi(int(raw_w), MIN_CAPTURE_DIM, MAX_CAPTURE_DIM),
+		clampi(int(raw_h), MIN_CAPTURE_DIM, MAX_CAPTURE_DIM)
+	)
+
+
+static func _resolve_detached_size(cfg: Dictionary) -> Vector2i:
+	var parsed: Vector2i = _parse_config_target_size(cfg)
+	if parsed != Vector2i.ZERO:
+		return parsed
+	return Vector2i(DEFAULT_DETACHED_WIDTH, DEFAULT_DETACHED_HEIGHT)
+
+
+static func _is_number(value: Variant) -> bool:
+	return (value is int or value is float) and not (value is bool)
+
+
+static func _to_vector3(value: Variant, fallback: Vector3) -> Vector3:
+	if value is Array:
+		var arr: Array = value as Array
+		if arr.size() >= 3 and _is_number(arr[0]) and _is_number(arr[1]) and _is_number(arr[2]):
+			return Vector3(float(arr[0]), float(arr[1]), float(arr[2]))
+	return fallback
+
+
+static func _to_vector2(value: Variant, fallback: Vector2) -> Vector2:
+	if value is Array:
+		var arr: Array = value as Array
+		if arr.size() >= 2 and _is_number(arr[0]) and _is_number(arr[1]):
+			return Vector2(float(arr[0]), float(arr[1]))
+	return fallback
+
+
+static func _to_zoom_vector(value: Variant) -> Vector2:
+	if _is_number(value):
+		var z: float = maxf(0.05, float(value))
+		return Vector2(z, z)
+	if value is Array:
+		var arr: Array = value as Array
+		if arr.size() >= 2 and _is_number(arr[0]) and _is_number(arr[1]):
+			return Vector2(maxf(0.05, float(arr[0])), maxf(0.05, float(arr[1])))
+		if arr.size() == 1 and _is_number(arr[0]):
+			var z1: float = maxf(0.05, float(arr[0]))
+			return Vector2(z1, z1)
+	return Vector2.ONE

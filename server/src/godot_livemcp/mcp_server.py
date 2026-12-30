@@ -107,18 +107,83 @@ def create_mcp_server(
         """Open the authenticated Live Web Viewer in a local browser window."""
         return web_server.open_in_browser()
 
+    @mcp.tool()
+    async def godot_set_view(
+        view_source: str | None = None,
+        camera_mode: str | None = None,
+        preset: str | None = None,
+        target_path: str | None = None,
+        target_pos: list[float] | None = None,
+        position: list[float] | None = None,
+        rotation_deg: list[float] | float | None = None,
+        look_at: list[float] | None = None,
+        yaw_deg: float | None = None,
+        pitch_deg: float | None = None,
+        distance: float | None = None,
+        offset: list[float] | None = None,
+        follow_target_yaw: bool | None = None,
+        projection: str | None = None,
+        fov: float | None = None,
+        ortho_size: float | None = None,
+        near: float | None = None,
+        far: float | None = None,
+        cull_mask: int | None = None,
+        zoom: float | list[float] | None = None,
+        aspect_preset: str | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        reset: bool = False,
+    ) -> dict[str, Any]:
+        """Configure the agent camera view source, mode, orbit preset, projection, and aspect ratio."""
+        raw_params: dict[str, Any] = {
+            "view_source": view_source,
+            "camera_mode": camera_mode,
+            "preset": preset,
+            "target_path": target_path,
+            "target_pos": target_pos,
+            "position": position,
+            "rotation_deg": rotation_deg,
+            "look_at": look_at,
+            "yaw_deg": yaw_deg,
+            "pitch_deg": pitch_deg,
+            "distance": distance,
+            "offset": offset,
+            "follow_target_yaw": follow_target_yaw,
+            "projection": projection,
+            "fov": fov,
+            "ortho_size": ortho_size,
+            "near": near,
+            "far": far,
+            "cull_mask": cull_mask,
+            "zoom": zoom,
+            "aspect_preset": aspect_preset,
+            "width": width,
+            "height": height,
+        }
+        config: dict[str, Any] = {k: v for k, v in raw_params.items() if v is not None}
+        if reset:
+            config["reset"] = True
+        return await session.rpc("view.set_config", config, timeout=5.0)
+
     @mcp.tool(structured_output=False)
     async def godot_look(
         width: int | None = None,
         height: int | None = None,
         jpeg_quality: float = 0.75,
+        view_override: dict[str, Any] | None = None,
     ) -> list[Any]:
-        """Capture a single main viewport JPEG frame and return image plus metadata."""
+        """Capture a single viewport JPEG frame (with optional temporary view override)."""
         params: dict[str, Any] = {
             "jpeg_quality": max(0.3, min(0.95, float(jpeg_quality))),
         }
+        override: dict[str, Any] = {}
+        if isinstance(view_override, dict):
+            override.update(view_override)
         if width is not None and height is not None:
-            params["view_override"] = {"width": int(width), "height": int(height)}
+            override["width"] = int(width)
+            override["height"] = int(height)
+        if override:
+            params["view_override"] = override
 
         result = await session.rpc("view.capture_once", params, timeout=10.0)
         jpeg_b64 = result.get("jpeg_base64")

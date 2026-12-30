@@ -33,6 +33,9 @@ func _ready() -> void:
 	_ws_server.register_handler("ping", _handle_ping)
 	_ws_server.register_handler("stream.set_enabled", _handle_stream_set_enabled)
 	_ws_server.register_handler("view.capture_once", _handle_view_capture_once)
+	_ws_server.register_handler("view.set_config", _handle_view_set_config)
+	_ws_server.register_handler("view.set_peek", _handle_view_set_peek)
+	_ws_server.register_handler("view.clear_peek", _handle_view_clear_peek)
 
 	_view_rig = ViewRig.new(self, _ws_server)
 
@@ -214,6 +217,45 @@ func _handle_view_capture_once(req_id: Variant, params: Dictionary) -> void:
 	)
 
 
+func _handle_view_set_config(req_id: Variant, params: Dictionary) -> void:
+	if _ws_server == null or _view_rig == null:
+		return
+	var res: Dictionary = _view_rig.set_agent_view_config(params)
+	if bool(res.get("ok", false)):
+		_ws_server.send_result(req_id, res)
+		return
+	var err_obj: Dictionary = res.get("error", {}) as Dictionary
+	_ws_server.send_error(
+		req_id,
+		int(err_obj.get("code", ViewRig.ERR_INVALID_VIEW_CONFIG)),
+		str(err_obj.get("message", "INVALID_VIEW_CONFIG")),
+		err_obj.get("data", null)
+	)
+
+
+func _handle_view_set_peek(req_id: Variant, params: Dictionary) -> void:
+	if _ws_server == null or _view_rig == null:
+		return
+	var res: Dictionary = _view_rig.set_peek_config(params)
+	if bool(res.get("ok", false)):
+		_ws_server.send_result(req_id, res)
+		return
+	var err_obj: Dictionary = res.get("error", {}) as Dictionary
+	_ws_server.send_error(
+		req_id,
+		int(err_obj.get("code", ViewRig.ERR_INVALID_VIEW_CONFIG)),
+		str(err_obj.get("message", "INVALID_VIEW_CONFIG")),
+		err_obj.get("data", null)
+	)
+
+
+func _handle_view_clear_peek(req_id: Variant, _params: Dictionary) -> void:
+	if _ws_server == null or _view_rig == null:
+		return
+	var res: Dictionary = _view_rig.clear_peek()
+	_ws_server.send_result(req_id, res)
+
+
 func _on_client_authenticated(client_name: String, viewer_url: Variant) -> void:
 	_client_generation += 1
 	_connected_client_name = client_name
@@ -226,7 +268,7 @@ func _on_client_authenticated(client_name: String, viewer_url: Variant) -> void:
 func _on_client_disconnected() -> void:
 	_client_generation += 1
 	if _view_rig != null:
-		_view_rig.set_stream_enabled(false)
+		_view_rig.on_client_disconnected()
 	set_viewer_active(false)
 	_connected_client_name = null
 	_viewer_url = null
