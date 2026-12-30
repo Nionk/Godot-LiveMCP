@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 from collections.abc import Callable
@@ -11,7 +12,7 @@ from mcp.types import TextContent
 
 from godot_livemcp import __version__
 from godot_livemcp.discovery import SessionManifest, list_live_sessions
-from godot_livemcp.frame_buffer import FrameRingBuffer
+from godot_livemcp.frame_buffer import FrameRingBuffer, stitch_contact_sheet
 from godot_livemcp.godot_client import GodotSessionManager
 from godot_livemcp.pause_gate import PauseGate
 from godot_livemcp.protocol import Gav1Frame
@@ -213,5 +214,147 @@ def create_mcp_server(
             Image(data=jpeg_bytes, format="jpeg").to_image_content(),
             TextContent(type="text", text=json.dumps(meta_payload)),
         ]
+
+    @mcp.tool()
+    async def godot_list_actions() -> dict[str, Any]:
+        """List game input actions separately from built-in Godot ui_* actions."""
+        return await session.rpc("input.list_actions", {}, timeout=5.0)
+
+    @mcp.tool()
+    async def godot_input(
+        kind: str,
+        action: str | None = None,
+        key: str | None = None,
+        mode: str | None = None,
+        duration_ticks: int | None = None,
+        duration_ms: int | None = None,
+        position: list[float] | None = None,
+        button: str | int | None = None,
+        delta: list[float] | None = None,
+        warp_mouse: bool | None = None,
+        wait: bool = True,
+    ) -> dict[str, Any]:
+        """Inject tick-accurate action, key, or 3-tier mouse input into Godot."""
+        blocked = pause_gate.check_mutating_allowed("godot_input")
+        if blocked is not None:
+            return blocked
+
+        raw_params: dict[str, Any] = {
+            "kind": kind,
+            "action": action,
+            "key": key,
+            "mode": mode,
+            "duration_ticks": duration_ticks,
+            "duration_ms": duration_ms,
+            "position": position,
+            "button": button,
+            "delta": delta,
+            "warp_mouse": warp_mouse,
+            "wait": bool(wait),
+        }
+        params: dict[str, Any] = {k: v for k, v in raw_params.items() if v is not None}
+        timeout = 10.0
+        if wait:
+            if duration_ms is not None and duration_ms > 0:
+                timeout = max(timeout, (float(duration_ms) / 1000.0) + 10.0)
+            if duration_ticks is not None and duration_ticks > 0:
+                timeout = max(timeout, (float(duration_ticks) / 30.0) + 10.0)
+        return await session.rpc("input.send", params, timeout=timeout)
+
+    @mcp.tool(structured_output=False)
+    async def godot_run_sequence(
+        steps: list[dict[str, Any]],
+        capture_interval_ticks: int = 0,
+        capture_interval_ms: int = 0,
+        max_captures: int = 9,
+    ) -> list[Any]:
+        """Run an ordered input sequence with optional inline tick-aligned contact-sheet captures."""
+        blocked = pause_gate.check_mutating_allowed("godot_run_sequence")
+        if blocked is not None:
+            return [TextContent(type="text", text=json.dumps(blocked))]
+
+        clamped_max = max(0, min(9, int(max_captures)))
+        params: dict[str, Any] = {
+            "steps": steps,
+            "capture_interval_ticks": max(0, int(capture_interval_ticks)),
+            "capture_interval_ms": max(0, int(capture_interval_ms)),
+            "max_captures": clamped_max,
+        }
+        result = await session.rpc("input.run_sequence", params, timeout=30.0)
+
+        raw_frames = result.get("frames")
+        frame_items = raw_frames if isinstance(raw_frames, list) else []
+        gav1_frames: list[Gav1Frame] = []
+        labels: list[str] = []
+        frame_meta_list: list[dict[str, Any]] = []
+
+        for idx, item in enumerate(frame_items):
+            if not isinstance(item, dict):
+                continue
+            jpeg_b64 = item.get("jpeg_base64")
+            if not isinstance(jpeg_b64, str) or not jpeg_b64:
+                continue
+            jpeg_bytes = base64.b64decode(jpeg_b64)
+            physics_tick = int(item.get("physics_tick", 0))
+            label = str(item.get("label") or f"#{idx + 1} t={physics_tick}")
+            gav1_frames.append(
+                Gav1Frame(
+                    frame_id=int(item.get("frame_id", idx + 1)),
+                    timestamp_ms=int(item.get("timestamp_ms", 0)),
+                    physics_tick=physics_tick,
+                    width=int(item.get("width", 0)),
+                    height=int(item.get("height", 0)),
+                    meta={"label": label, "source": "sequence"},
+                    jpeg_bytes=jpeg_bytes,
+                )
+            )
+            labels.append(label)
+            frame_meta_list.append({k: v for k, v in item.items() if k != "jpeg_base64"})
+
+        summary: dict[str, Any] = {
+            "ok": bool(result.get("ok", True)),
+            "timeline": result.get("timeline", []),
+            "frames": frame_meta_list,
+            "frame_count": len(frame_meta_list),
+            "viewer_url": web_server.viewer_url,
+            "paused": pause_gate.paused,
+        }
+        if "cancelled" in result:
+            summary["cancelled"] = bool(result["cancelled"])
+        if "capture_errors" in result:
+            summary["capture_errors"] = result["capture_errors"]
+
+        if not gav1_frames:
+            return [TextContent(type="text", text=json.dumps(summary))]
+
+        sheet_bytes = await asyncio.to_thread(stitch_contact_sheet, gav1_frames, labels)
+        return [
+            Image(data=sheet_bytes, format="jpeg").to_image_content(),
+            TextContent(type="text", text=json.dumps(summary)),
+        ]
+
+    @mcp.tool()
+    async def godot_time_control(
+        command: str,
+        time_scale: float | None = None,
+        ticks: int | None = None,
+        capture_after: bool | None = None,
+    ) -> dict[str, Any]:
+        """Pause, resume, scale time, or deterministically step physics ticks."""
+        blocked = pause_gate.check_mutating_allowed("godot_time_control")
+        if blocked is not None:
+            return blocked
+
+        raw_params: dict[str, Any] = {
+            "command": command,
+            "time_scale": time_scale,
+            "ticks": ticks,
+            "capture_after": capture_after,
+        }
+        params: dict[str, Any] = {k: v for k, v in raw_params.items() if v is not None}
+        timeout = 15.0
+        if ticks is not None and ticks > 0:
+            timeout = max(timeout, (float(ticks) / 30.0) + 10.0)
+        return await session.rpc("time.control", params, timeout=timeout)
 
     return mcp

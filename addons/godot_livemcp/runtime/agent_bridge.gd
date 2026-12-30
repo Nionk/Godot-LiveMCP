@@ -3,12 +3,16 @@ extends Node
 const SessionDiscovery := preload("res://addons/godot_livemcp/runtime/session_discovery.gd")
 const WsServer := preload("res://addons/godot_livemcp/runtime/ws_server.gd")
 const ViewRig := preload("res://addons/godot_livemcp/runtime/view_rig.gd")
+const InputDriver := preload("res://addons/godot_livemcp/runtime/input_driver.gd")
+const TimeController := preload("res://addons/godot_livemcp/runtime/time_controller.gd")
 
 const DEFAULT_PORT: int = 18765
 
 var _discovery: SessionDiscovery = null
 var _ws_server: WsServer = null
 var _view_rig: ViewRig = null
+var _input_driver: InputDriver = null
+var _time_controller: TimeController = null
 var _telemetry_providers: Dictionary = {}
 var _virtual_mouse_position: Vector2 = Vector2.ZERO
 var _active: bool = false
@@ -23,6 +27,7 @@ var _client_generation: int = 0
 
 func _ready() -> void:
 	process_mode = Node.PROCESS_MODE_ALWAYS
+	process_physics_priority = 1000
 
 	var preferred_port: int = _resolve_preferred_port()
 	var token: String = SessionDiscovery.get_or_generate_token()
@@ -36,11 +41,22 @@ func _ready() -> void:
 	_ws_server.register_handler("view.set_config", _handle_view_set_config)
 	_ws_server.register_handler("view.set_peek", _handle_view_set_peek)
 	_ws_server.register_handler("view.clear_peek", _handle_view_clear_peek)
+	_ws_server.register_handler("input.list_actions", _handle_input_list_actions)
+	_ws_server.register_handler("input.send", _handle_input_send)
+	_ws_server.register_handler("input.run_sequence", _handle_input_run_sequence)
+	_ws_server.register_handler("input.cancel_all", _handle_input_cancel_all)
+	_ws_server.register_handler("time.control", _handle_time_control)
 
 	_view_rig = ViewRig.new(self, _ws_server)
+	_input_driver = InputDriver.new(self, _capture_for_subsystem)
+	_time_controller = TimeController.new(self, _capture_for_subsystem)
+	_view_rig.set_active_actions_provider(_input_driver.get_active_actions)
 
 	var bound_port: int = _ws_server.start(preferred_port, token, _build_auth_metadata)
 	if bound_port <= 0:
+		_input_driver.cancel_all(true)
+		_input_driver = null
+		_time_controller = null
 		_view_rig.shutdown()
 		_view_rig = null
 		_ws_server = null
@@ -49,6 +65,9 @@ func _ready() -> void:
 	_discovery = SessionDiscovery.new()
 	var write_err: Error = _discovery.write_initial(bound_port, token)
 	if write_err != OK:
+		_input_driver.cancel_all(true)
+		_input_driver = null
+		_time_controller = null
 		_view_rig.shutdown()
 		_view_rig = null
 		_ws_server.stop()
@@ -66,6 +85,13 @@ func _process(_delta: float) -> void:
 	if _view_rig != null:
 		_view_rig.poll()
 	_flush_manifest_if_dirty()
+
+
+func _physics_process(_delta: float) -> void:
+	if _input_driver != null:
+		_input_driver.on_physics_tick()
+	if _time_controller != null:
+		_time_controller.on_physics_tick()
 
 
 func _notification(what: int) -> void:
@@ -112,6 +138,8 @@ func set_virtual_mouse_position(pos: Vector2) -> void:
 
 
 func get_virtual_mouse_position() -> Vector2:
+	if _input_driver != null:
+		return _input_driver.get_virtual_mouse_position()
 	return _virtual_mouse_position
 
 
@@ -256,6 +284,87 @@ func _handle_view_clear_peek(req_id: Variant, _params: Dictionary) -> void:
 	_ws_server.send_result(req_id, res)
 
 
+func _capture_for_subsystem(
+	callback: Callable,
+	view_override: Dictionary = {},
+	jpeg_quality: float = ViewRig.DEFAULT_JPEG_QUALITY
+) -> void:
+	if _view_rig == null:
+		if callback.is_valid():
+			callback.call(false, {
+				"code": ViewRig.ERR_CAPTURE_FAILED,
+				"message": "CAPTURE_FAILED: View rig is unavailable",
+				"data": {"code": "CAPTURE_FAILED"},
+			})
+		return
+	_view_rig.capture_agent_frame(callback, view_override, jpeg_quality)
+
+
+func _handle_input_list_actions(req_id: Variant, _params: Dictionary) -> void:
+	if _ws_server == null or _input_driver == null:
+		return
+	_ws_server.send_result(req_id, _input_driver.list_actions())
+
+
+func _handle_input_send(req_id: Variant, params: Dictionary) -> void:
+	if _ws_server == null or _input_driver == null:
+		return
+	var req_generation: int = _client_generation
+	_input_driver.send(
+		params,
+		func(ok: bool, payload: Dictionary) -> void:
+			_send_async_rpc_reply(req_id, req_generation, ok, payload, InputDriver.ERR_INVALID_INPUT, "INVALID_INPUT")
+	)
+
+
+func _handle_input_run_sequence(req_id: Variant, params: Dictionary) -> void:
+	if _ws_server == null or _input_driver == null:
+		return
+	var req_generation: int = _client_generation
+	_input_driver.run_sequence(
+		params,
+		func(ok: bool, payload: Dictionary) -> void:
+			_send_async_rpc_reply(req_id, req_generation, ok, payload, InputDriver.ERR_INVALID_INPUT, "INVALID_INPUT")
+	)
+
+
+func _handle_input_cancel_all(req_id: Variant, _params: Dictionary) -> void:
+	if _ws_server == null or _input_driver == null:
+		return
+	var released: Array[String] = _input_driver.cancel_all(false)
+	_ws_server.send_result(req_id, {"released": released})
+
+
+func _handle_time_control(req_id: Variant, params: Dictionary) -> void:
+	if _ws_server == null or _time_controller == null:
+		return
+	var req_generation: int = _client_generation
+	_time_controller.execute(
+		params,
+		func(ok: bool, payload: Dictionary) -> void:
+			_send_async_rpc_reply(req_id, req_generation, ok, payload, TimeController.ERR_INVALID_TIME_PARAMS, "INVALID_TIME_PARAMS")
+	)
+
+
+func _send_async_rpc_reply(
+	req_id: Variant,
+	req_generation: int,
+	ok: bool,
+	payload: Dictionary,
+	fallback_code: int,
+	fallback_message: String
+) -> void:
+	if _ws_server == null or req_generation != _client_generation or not _ws_server.has_active_client():
+		return
+	if ok:
+		_ws_server.send_result(req_id, payload)
+	else:
+		var code: int = int(payload.get("code", fallback_code))
+		var message: String = str(payload.get("message", fallback_message))
+		var data: Variant = payload.get("data", null)
+		_ws_server.send_error(req_id, code, message, data)
+
+
 func _on_client_authenticated(client_name: String, viewer_url: Variant) -> void:
 	_client_generation += 1
 	_connected_client_name = client_name
@@ -267,6 +376,10 @@ func _on_client_authenticated(client_name: String, viewer_url: Variant) -> void:
 
 func _on_client_disconnected() -> void:
 	_client_generation += 1
+	if _input_driver != null:
+		_input_driver.cancel_all(true)
+	if _time_controller != null:
+		_time_controller.on_client_disconnected()
 	if _view_rig != null:
 		_view_rig.on_client_disconnected()
 	set_viewer_active(false)
@@ -289,6 +402,12 @@ func _cleanup() -> void:
 		return
 	_cleaned_up = true
 	_active = false
+	if _input_driver != null:
+		_input_driver.cancel_all(true)
+		_input_driver = null
+	if _time_controller != null:
+		_time_controller.on_client_disconnected()
+		_time_controller = null
 	if _view_rig != null:
 		_view_rig.shutdown()
 		_view_rig = null

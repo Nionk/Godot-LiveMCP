@@ -1,0 +1,1143 @@
+extends RefCounted
+
+const ERR_PERMISSION_DENIED: int = -32030
+const ERR_INVALID_INPUT: int = -32031
+const ERR_INPUT_BUSY: int = -32032
+
+const MAX_SEQUENCE_CAPTURES: int = 9
+const MAX_SEQUENCE_STEPS: int = 256
+const MAX_DURATION_TICKS: int = 6000
+const MAX_DURATION_MS: int = 120000
+const DEFAULT_TAP_TICKS: int = 2
+const DEFAULT_HOLD_TICKS: int = 10
+const DEFAULT_DOUBLE_TAP_GAP_TICKS: int = 4
+const DEFAULT_DRAG_TICKS: int = 8
+
+const VALID_KINDS: PackedStringArray = [
+	"action",
+	"key",
+	"mouse_move",
+	"mouse_button",
+	"mouse_click",
+	"mouse_drag",
+	"mouse_wheel",
+]
+const VALID_MODES: PackedStringArray = ["press", "release", "tap", "hold", "double_tap"]
+const VALID_STEP_TYPES: PackedStringArray = [
+	"action",
+	"key",
+	"mouse_move",
+	"mouse_button",
+	"mouse_click",
+	"mouse_drag",
+	"mouse_wheel",
+	"capture",
+	"wait",
+]
+
+var _owner: Node = null
+var _capture_provider: Callable = Callable()
+
+var _held_actions: Dictionary = {}
+var _held_keys: Dictionary = {}
+var _held_mouse_buttons: Dictionary = {}
+var _virtual_mouse_position: Vector2 = Vector2.ZERO
+var _mouse_entered_sent: bool = false
+
+var _active_tasks: Array[Dictionary] = []
+var _active_sequence: Dictionary = {}
+var _sequence_generation: int = 0
+var _next_task_id: int = 1
+
+
+func _init(owner: Node, capture_provider: Callable = Callable()) -> void:
+	_owner = owner
+	_capture_provider = capture_provider
+
+
+func set_capture_provider(capture_provider: Callable) -> void:
+	_capture_provider = capture_provider
+
+
+func get_virtual_mouse_position() -> Vector2:
+	return _virtual_mouse_position
+
+
+func get_active_actions() -> Array[String]:
+	var active: Array[String] = []
+	var action_keys: Array = _held_actions.keys()
+	action_keys.sort()
+	for action_name: Variant in action_keys:
+		active.append(str(action_name))
+
+	var key_names: Array = _held_keys.keys()
+	key_names.sort()
+	for key_name: Variant in key_names:
+		active.append("key:%s" % str(key_name))
+
+	var btn_keys: Array = _held_mouse_buttons.keys()
+	btn_keys.sort()
+	for btn_raw: Variant in btn_keys:
+		active.append("mouse:%s" % _mouse_button_label(int(btn_raw)))
+	return active
+
+
+func list_actions() -> Dictionary:
+	var game_actions: Array[String] = []
+	var builtin_ui_actions: Array[String] = []
+	for action_sn: StringName in InputMap.get_actions():
+		var action_name: String = String(action_sn)
+		if action_name.begins_with("ui_"):
+			builtin_ui_actions.append(action_name)
+		else:
+			game_actions.append(action_name)
+	game_actions.sort()
+	builtin_ui_actions.sort()
+	return {
+		"game_actions": game_actions,
+		"builtin_ui_actions": builtin_ui_actions,
+	}
+
+
+func cancel_all(drop_callbacks: bool = false) -> Array[String]:
+	_sequence_generation += 1
+	var released: Array[String] = []
+
+	var pending_tasks: Array[Dictionary] = _active_tasks.duplicate()
+	_active_tasks.clear()
+
+	if not _active_sequence.is_empty():
+		var seq: Dictionary = _active_sequence
+		_active_sequence = {}
+		if not drop_callbacks:
+			var seq_cb: Callable = seq.get("callback", Callable()) as Callable
+			if seq_cb.is_valid():
+				seq_cb.call(true, {
+					"ok": true,
+					"cancelled": true,
+					"timeline": seq.get("timeline", []),
+					"frames": _compact_frames(seq.get("frames", []) as Array),
+				})
+
+	var action_keys: Array = _held_actions.keys().duplicate()
+	for action_name: Variant in action_keys:
+		var name_str: String = str(action_name)
+		_inject_action(name_str, false, 0.0)
+		released.append(name_str)
+
+	var key_names: Array = _held_keys.keys().duplicate()
+	for key_name: Variant in key_names:
+		var key_str: String = str(key_name)
+		var kc: Key = int(_held_keys[key_name]) as Key
+		_inject_key(key_str, kc, false)
+		released.append("key:%s" % key_str)
+
+	var btn_keys: Array = _held_mouse_buttons.keys().duplicate()
+	for btn_raw: Variant in btn_keys:
+		var btn: MouseButton = int(btn_raw) as MouseButton
+		var last_pos: Vector2 = _held_mouse_buttons.get(btn_raw, _virtual_mouse_position) as Vector2
+		_inject_mouse_button(btn, last_pos, false, false, false)
+		released.append("mouse:%s" % _mouse_button_label(btn))
+
+	Input.flush_buffered_events()
+
+	if not drop_callbacks:
+		var end_tick: int = Engine.get_physics_frames()
+		for task: Dictionary in pending_tasks:
+			var cb: Callable = task.get("callback", Callable()) as Callable
+			if cb.is_valid():
+				cb.call(true, {
+					"ok": true,
+					"completed": false,
+					"cancelled": true,
+					"started_tick": int(task.get("started_tick", end_tick)),
+					"ended_tick": end_tick,
+					"active_actions": get_active_actions(),
+				})
+
+	released.sort()
+	return released
+
+
+func send(params: Dictionary, callback: Callable) -> void:
+	var prepared: Dictionary = _prepare_input_spec(params)
+	if not bool(prepared.get("ok", false)):
+		if callback.is_valid():
+			callback.call(false, prepared["error"] as Dictionary)
+		return
+
+	var spec: Dictionary = prepared["spec"] as Dictionary
+	var warp_err: Dictionary = _check_warp_permission(bool(spec.get("warp_mouse", false)))
+	if not warp_err.is_empty():
+		if callback.is_valid():
+			callback.call(false, warp_err)
+		return
+
+	var kind: String = str(spec["kind"])
+	var mode: String = str(spec["mode"])
+	var want_wait: bool = true
+	var raw_wait: Variant = params.get("wait", true)
+	if raw_wait is bool:
+		want_wait = raw_wait as bool
+	var start_tick: int = Engine.get_physics_frames()
+
+	var is_timed: bool = _is_timed_input(kind, mode)
+	if not is_timed:
+		_execute_instant_input(spec)
+		if callback.is_valid():
+			callback.call(true, {
+				"ok": true,
+				"completed": true,
+				"started_tick": start_tick,
+				"ended_tick": Engine.get_physics_frames(),
+				"active_actions": get_active_actions(),
+			})
+		return
+
+	var task_cb: Callable = callback if want_wait else Callable()
+	_start_timed_task(spec, task_cb, false)
+	if not want_wait and callback.is_valid():
+		callback.call(true, {
+			"ok": true,
+			"completed": false,
+			"started_tick": start_tick,
+			"ended_tick": null,
+			"active_actions": get_active_actions(),
+		})
+
+
+func run_sequence(params: Dictionary, callback: Callable) -> void:
+	if not _active_sequence.is_empty():
+		if callback.is_valid():
+			callback.call(false, _make_error(
+				ERR_INPUT_BUSY,
+				"INPUT_BUSY: Another input sequence is already running",
+				"INPUT_BUSY"
+			))
+		return
+
+	var raw_steps: Variant = params.get("steps", null)
+	if not (raw_steps is Array):
+		if callback.is_valid():
+			callback.call(false, _make_error(
+				ERR_INVALID_INPUT,
+				"INVALID_INPUT: 'steps' must be an array of step objects",
+				"INVALID_INPUT"
+			))
+		return
+
+	var step_list: Array = raw_steps as Array
+	if step_list.size() > MAX_SEQUENCE_STEPS:
+		if callback.is_valid():
+			callback.call(false, _make_error(
+				ERR_INVALID_INPUT,
+				"INVALID_INPUT: Sequence exceeds max %d steps" % MAX_SEQUENCE_STEPS,
+				"INVALID_INPUT"
+			))
+		return
+
+	var capture_interval_ticks: int = maxi(0, _to_int(params.get("capture_interval_ticks", 0), 0))
+	var capture_interval_ms: int = maxi(0, _to_int(params.get("capture_interval_ms", 0), 0))
+	var max_captures: int = clampi(_to_int(params.get("max_captures", MAX_SEQUENCE_CAPTURES), MAX_SEQUENCE_CAPTURES), 0, MAX_SEQUENCE_CAPTURES)
+
+	if step_list.is_empty():
+		if callback.is_valid():
+			callback.call(true, {
+				"ok": true,
+				"timeline": [],
+				"frames": [],
+			})
+		return
+
+	var compiled: Dictionary = _compile_sequence_steps(step_list)
+	if not bool(compiled.get("ok", false)):
+		if callback.is_valid():
+			callback.call(false, compiled["error"] as Dictionary)
+		return
+
+	var compiled_steps: Array[Dictionary] = compiled["steps"] as Array[Dictionary]
+	var min_end_tick: int = int(compiled["min_end_tick"])
+	var min_end_ms: int = int(compiled["min_end_ms"])
+	var now_tick: int = Engine.get_physics_frames()
+	var now_ms: int = Time.get_ticks_msec()
+
+	_sequence_generation += 1
+	_active_sequence = {
+		"generation": _sequence_generation,
+		"started_tick": now_tick,
+		"started_ms": now_ms,
+		"elapsed_ticks": 0,
+		"steps": compiled_steps,
+		"next_step_idx": 0,
+		"min_end_tick": min_end_tick,
+		"min_end_ms": min_end_ms,
+		"active_subtasks": 0,
+		"steps_done": false,
+		"capture_interval_ticks": capture_interval_ticks,
+		"capture_interval_ms": capture_interval_ms,
+		"next_capture_tick": 0,
+		"next_capture_ms": 0,
+		"max_captures": max_captures,
+		"captures_requested": 0,
+		"pending_captures": 0,
+		"timeline": [],
+		"frames": [],
+		"capture_errors": [],
+		"callback": callback,
+	}
+
+	_advance_active_sequence(0, 0)
+	_maybe_finalize_sequence()
+
+
+func on_physics_tick() -> void:
+	_advance_active_tasks()
+	if not _active_sequence.is_empty():
+		var elapsed_ticks: int = int(_active_sequence["elapsed_ticks"]) + 1
+		_active_sequence["elapsed_ticks"] = elapsed_ticks
+		var elapsed_ms: int = Time.get_ticks_msec() - int(_active_sequence["started_ms"])
+		_advance_active_sequence(elapsed_ticks, elapsed_ms)
+		_maybe_finalize_sequence()
+
+
+func _advance_active_tasks() -> void:
+	if _active_tasks.is_empty():
+		return
+	var now_ms: int = Time.get_ticks_msec()
+	var idx: int = 0
+	while idx < _active_tasks.size():
+		var task: Dictionary = _active_tasks[idx]
+		var finished: bool = _tick_task(task, now_ms)
+		if finished:
+			_active_tasks.remove_at(idx)
+			var is_subtask: bool = bool(task.get("sequence_subtask", false))
+			if is_subtask and not _active_sequence.is_empty():
+				var sub_gen: int = int(task.get("sequence_generation", -1))
+				if sub_gen == int(_active_sequence.get("generation", -2)):
+					_active_sequence["active_subtasks"] = maxi(0, int(_active_sequence["active_subtasks"]) - 1)
+			var cb: Callable = task.get("callback", Callable()) as Callable
+			if cb.is_valid():
+				cb.call(true, {
+					"ok": true,
+					"completed": true,
+					"started_tick": int(task["started_tick"]),
+					"ended_tick": Engine.get_physics_frames(),
+					"active_actions": get_active_actions(),
+				})
+			continue
+		idx += 1
+
+
+func _tick_task(task: Dictionary, now_ms: int) -> bool:
+	var task_type: String = str(task["task_type"])
+	task["phase_ticks"] = int(task["phase_ticks"]) + 1
+	var phase_ticks: int = int(task["phase_ticks"])
+	var use_ms: bool = bool(task.get("use_ms", false))
+	var phase_ms: int = now_ms - int(task["phase_started_ms"])
+
+	if task_type == "hold":
+		var target_ticks: int = int(task["duration_ticks"])
+		var target_ms: int = int(task["duration_ms"])
+		var reached: bool = (phase_ms >= target_ms) if use_ms else (phase_ticks >= target_ticks)
+		if not reached:
+			return false
+		_release_spec(task["spec"] as Dictionary)
+		return true
+
+	if task_type == "double_tap":
+		var stage: int = int(task["stage"])
+		var tap_ticks: int = int(task["tap_ticks"])
+		var gap_ticks: int = int(task["gap_ticks"])
+		var tap_ms: int = int(task["tap_ms"])
+		var gap_ms: int = int(task["gap_ms"])
+		if stage == 0:
+			var done0: bool = (phase_ms >= tap_ms) if use_ms else (phase_ticks >= tap_ticks)
+			if not done0:
+				return false
+			_release_spec(task["spec"] as Dictionary)
+			task["stage"] = 1
+			task["phase_ticks"] = 0
+			task["phase_started_ms"] = now_ms
+			return false
+		elif stage == 1:
+			var done1: bool = (phase_ms >= gap_ms) if use_ms else (phase_ticks >= gap_ticks)
+			if not done1:
+				return false
+			_press_spec(task["spec"] as Dictionary, true)
+			task["stage"] = 2
+			task["phase_ticks"] = 0
+			task["phase_started_ms"] = now_ms
+			return false
+		else:
+			var done2: bool = (phase_ms >= tap_ms) if use_ms else (phase_ticks >= tap_ticks)
+			if not done2:
+				return false
+			_release_spec(task["spec"] as Dictionary)
+			return true
+
+	if task_type == "drag":
+		var total_ticks: int = int(task["duration_ticks"])
+		var total_ms: int = int(task["duration_ms"])
+		var t: float = 1.0
+		if use_ms and total_ms > 0:
+			t = clampf(float(phase_ms) / float(total_ms), 0.0, 1.0)
+		elif total_ticks > 0:
+			t = clampf(float(phase_ticks) / float(total_ticks), 0.0, 1.0)
+		var start_pos: Vector2 = task["start_pos"] as Vector2
+		var end_pos: Vector2 = task["end_pos"] as Vector2
+		var next_pos: Vector2 = start_pos.lerp(end_pos, t)
+		var rel: Vector2 = next_pos - _virtual_mouse_position
+		var drag_spec: Dictionary = task["spec"] as Dictionary
+		_inject_mouse_motion(next_pos, rel, bool(drag_spec.get("warp_mouse", false)))
+		if t < 1.0:
+			return false
+		_inject_mouse_button(
+			int(drag_spec["button"]) as MouseButton,
+			end_pos,
+			false,
+			false,
+			bool(drag_spec.get("warp_mouse", false))
+		)
+		return true
+
+	return true
+
+
+func _advance_active_sequence(elapsed_ticks: int, elapsed_ms: int) -> void:
+	if _active_sequence.is_empty():
+		return
+	var seq: Dictionary = _active_sequence
+	var steps: Array[Dictionary] = seq["steps"] as Array[Dictionary]
+	var timeline: Array = seq["timeline"] as Array
+	var cur_tick: int = Engine.get_physics_frames()
+
+	while int(seq["next_step_idx"]) < steps.size():
+		var idx: int = int(seq["next_step_idx"])
+		var step: Dictionary = steps[idx]
+		var ready: bool = false
+		if bool(step["use_ms"]):
+			ready = elapsed_ms >= int(step["at_ms"])
+		else:
+			ready = elapsed_ticks >= int(step["at_tick"])
+		if not ready:
+			break
+
+		seq["next_step_idx"] = idx + 1
+		var step_type: String = str(step["type"])
+		var event_entry: Dictionary = {
+			"step_index": int(step["orig_index"]),
+			"type": step_type,
+			"physics_tick": cur_tick,
+			"elapsed_ticks": elapsed_ticks,
+			"elapsed_ms": elapsed_ms,
+		}
+		if step_type == "capture":
+			var label: String = str(step.get("label", ""))
+			if label.is_empty():
+				label = "step_%d_t=%d" % [int(step["orig_index"]), cur_tick]
+			var cap_ok: bool = _trigger_sequence_capture(
+				seq,
+				label,
+				step.get("view_override", {}) as Dictionary,
+				float(step.get("jpeg_quality", 0.75))
+			)
+			event_entry["label"] = label
+			event_entry["captured"] = cap_ok
+			if not cap_ok:
+				event_entry["skipped"] = "max_captures_reached"
+		elif step_type == "wait":
+			pass
+		else:
+			var spec: Dictionary = step["spec"] as Dictionary
+			var kind: String = str(spec["kind"])
+			var mode: String = str(spec["mode"])
+			event_entry["kind"] = kind
+			event_entry["mode"] = mode
+			if spec.has("action"):
+				event_entry["action"] = str(spec["action"])
+			if spec.has("key"):
+				event_entry["key"] = str(spec["key"])
+			if _is_timed_input(kind, mode):
+				_start_timed_task(spec, Callable(), true)
+			else:
+				_execute_instant_input(spec)
+		timeline.append(event_entry)
+
+	# Interval captures (at most one per tick to avoid duplicate captures).
+	var interval_ticks: int = int(seq["capture_interval_ticks"])
+	var interval_ms: int = int(seq["capture_interval_ms"])
+	var max_caps: int = int(seq["max_captures"])
+	if int(seq["captures_requested"]) < max_caps:
+		var trigger_interval: bool = false
+		if interval_ticks > 0 and elapsed_ticks >= int(seq["next_capture_tick"]):
+			trigger_interval = true
+			seq["next_capture_tick"] = elapsed_ticks + interval_ticks
+		elif interval_ms > 0 and elapsed_ms >= int(seq["next_capture_ms"]):
+			trigger_interval = true
+			seq["next_capture_ms"] = elapsed_ms + interval_ms
+		if trigger_interval:
+			var int_label: String = "t=%d" % cur_tick
+			_trigger_sequence_capture(seq, int_label, {}, 0.75)
+
+	var all_steps_fired: bool = int(seq["next_step_idx"]) >= steps.size()
+	var past_min_end: bool = elapsed_ticks >= int(seq["min_end_tick"]) and elapsed_ms >= int(seq["min_end_ms"])
+	var no_subtasks: bool = int(seq["active_subtasks"]) <= 0
+	if all_steps_fired and past_min_end and no_subtasks:
+		seq["steps_done"] = true
+
+
+func _trigger_sequence_capture(
+	seq: Dictionary,
+	label: String,
+	view_override: Dictionary,
+	jpeg_quality: float
+) -> bool:
+	if int(seq["captures_requested"]) >= int(seq["max_captures"]):
+		return false
+	if not _capture_provider.is_valid():
+		return false
+
+	var seq_gen: int = int(seq["generation"])
+	var requested_tick: int = Engine.get_physics_frames()
+	var requested_ms: int = _now_unix_ms()
+	var frames_arr: Array = seq["frames"] as Array
+	var slot_index: int = frames_arr.size()
+	frames_arr.append(null)
+	seq["captures_requested"] = int(seq["captures_requested"]) + 1
+	seq["pending_captures"] = int(seq["pending_captures"]) + 1
+
+	_capture_provider.call(
+		func(ok: bool, payload: Dictionary) -> void:
+			if _active_sequence.is_empty() or int(_active_sequence.get("generation", -1)) != seq_gen:
+				return
+			var cur_seq: Dictionary = _active_sequence
+			cur_seq["pending_captures"] = maxi(0, int(cur_seq["pending_captures"]) - 1)
+			var cur_frames: Array = cur_seq["frames"] as Array
+			if ok:
+				if slot_index >= 0 and slot_index < cur_frames.size():
+					cur_frames[slot_index] = {
+						"label": label,
+						"frame_id": int(payload.get("frame_id", 0)),
+						"width": int(payload.get("width", 0)),
+						"height": int(payload.get("height", 0)),
+						"physics_tick": int(payload.get("physics_tick", requested_tick)),
+						"timestamp_ms": int(payload.get("timestamp_ms", requested_ms)),
+						"jpeg_base64": str(payload.get("jpeg_base64", "")),
+					}
+			else:
+				var errors_arr: Array = cur_seq["capture_errors"] as Array
+				errors_arr.append({
+					"label": label,
+					"physics_tick": requested_tick,
+					"timestamp_ms": requested_ms,
+					"code": int(payload.get("code", -32021)),
+					"message": str(payload.get("message", "CAPTURE_FAILED")),
+					"data": payload.get("data", null),
+				})
+			_maybe_finalize_sequence(),
+		view_override,
+		clampf(jpeg_quality, 0.3, 0.95)
+	)
+	return true
+
+
+func _maybe_finalize_sequence() -> void:
+	if _active_sequence.is_empty():
+		return
+	if not bool(_active_sequence.get("steps_done", false)):
+		return
+	if int(_active_sequence.get("pending_captures", 0)) > 0:
+		return
+
+	var seq: Dictionary = _active_sequence
+	_active_sequence = {}
+	var cb: Callable = seq.get("callback", Callable()) as Callable
+	if not cb.is_valid():
+		return
+
+	var result: Dictionary = {
+		"ok": true,
+		"timeline": seq.get("timeline", []),
+		"frames": _compact_frames(seq.get("frames", []) as Array),
+	}
+	var cap_errors: Array = seq.get("capture_errors", []) as Array
+	if not cap_errors.is_empty():
+		result["capture_errors"] = cap_errors
+	cb.call(true, result)
+
+
+static func _compact_frames(raw_frames: Array) -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
+	for item: Variant in raw_frames:
+		if item is Dictionary:
+			out.append(item as Dictionary)
+	return out
+
+
+func _start_timed_task(spec: Dictionary, callback: Callable, is_subtask: bool) -> void:
+	var kind: String = str(spec["kind"])
+	var mode: String = str(spec["mode"])
+	var now_tick: int = Engine.get_physics_frames()
+	var now_ms: int = Time.get_ticks_msec()
+	var has_ms: bool = bool(spec.get("use_ms", false))
+	var duration_ticks: int = int(spec.get("duration_ticks", DEFAULT_TAP_TICKS))
+	var duration_ms: int = int(spec.get("duration_ms", 0))
+
+	var task: Dictionary = {
+		"id": _next_task_id,
+		"spec": spec,
+		"started_tick": now_tick,
+		"phase_ticks": 0,
+		"phase_started_ms": now_ms,
+		"use_ms": has_ms,
+		"duration_ticks": maxi(1, duration_ticks),
+		"duration_ms": maxi(1, duration_ms),
+		"callback": callback,
+		"sequence_subtask": is_subtask,
+		"sequence_generation": int(_active_sequence.get("generation", -1)) if is_subtask else -1,
+	}
+	_next_task_id += 1
+
+	if kind == "mouse_drag":
+		var start_pos: Vector2 = spec["from_pos"] as Vector2 if bool(spec.get("has_from", false)) else _virtual_mouse_position
+		var end_pos: Vector2 = spec["to_pos"] as Vector2 if bool(spec.get("has_to", false)) else (start_pos + (spec["delta"] as Vector2))
+		task["task_type"] = "drag"
+		task["start_pos"] = start_pos
+		task["end_pos"] = end_pos
+		if not spec.has("duration_ticks") and not has_ms:
+			task["duration_ticks"] = DEFAULT_DRAG_TICKS
+		_inject_mouse_motion(start_pos, start_pos - _virtual_mouse_position, bool(spec.get("warp_mouse", false)))
+		_inject_mouse_button(int(spec["button"]) as MouseButton, start_pos, true, false, bool(spec.get("warp_mouse", false)))
+	elif mode == "double_tap":
+		task["task_type"] = "double_tap"
+		task["stage"] = 0
+		task["tap_ticks"] = maxi(1, int(spec.get("duration_ticks", DEFAULT_TAP_TICKS)))
+		task["gap_ticks"] = DEFAULT_DOUBLE_TAP_GAP_TICKS
+		task["tap_ms"] = maxi(1, int(spec.get("duration_ms", 40)))
+		task["gap_ms"] = 60
+		_press_spec(spec, false)
+	else:
+		task["task_type"] = "hold"
+		_press_spec(spec, false)
+
+	_active_tasks.append(task)
+	if is_subtask and not _active_sequence.is_empty():
+		_active_sequence["active_subtasks"] = int(_active_sequence["active_subtasks"]) + 1
+
+
+func _execute_instant_input(spec: Dictionary) -> void:
+	var kind: String = str(spec["kind"])
+	var mode: String = str(spec["mode"])
+	if kind == "mouse_move":
+		var next_pos: Vector2 = spec["position"] as Vector2 if bool(spec.get("has_position", false)) else (_virtual_mouse_position + (spec["delta"] as Vector2))
+		var rel: Vector2 = spec["delta"] as Vector2 if bool(spec.get("has_delta", false)) and not bool(spec.get("has_position", false)) else (next_pos - _virtual_mouse_position)
+		_inject_mouse_motion(next_pos, rel, bool(spec.get("warp_mouse", false)))
+		return
+	if kind == "mouse_wheel":
+		var wheel_btn: MouseButton = int(spec["button"]) as MouseButton
+		var pos: Vector2 = spec["position"] as Vector2 if bool(spec.get("has_position", false)) else _virtual_mouse_position
+		_inject_mouse_button(wheel_btn, pos, true, false, bool(spec.get("warp_mouse", false)))
+		_inject_mouse_button(wheel_btn, pos, false, false, bool(spec.get("warp_mouse", false)))
+		return
+	if mode == "press":
+		_press_spec(spec, false)
+	elif mode == "release":
+		_release_spec(spec)
+
+
+func _press_spec(spec: Dictionary, is_double: bool) -> void:
+	var kind: String = str(spec["kind"])
+	if kind == "action":
+		_inject_action(str(spec["action"]), true, float(spec.get("strength", 1.0)))
+	elif kind == "key":
+		_inject_key(str(spec["key"]), int(spec["keycode"]) as Key, true)
+	elif kind == "mouse_button" or kind == "mouse_click":
+		var pos: Vector2 = spec["position"] as Vector2 if bool(spec.get("has_position", false)) else _virtual_mouse_position
+		_inject_mouse_button(int(spec["button"]) as MouseButton, pos, true, is_double, bool(spec.get("warp_mouse", false)))
+
+
+func _release_spec(spec: Dictionary) -> void:
+	var kind: String = str(spec["kind"])
+	if kind == "action":
+		_inject_action(str(spec["action"]), false, 0.0)
+	elif kind == "key":
+		_inject_key(str(spec["key"]), int(spec["keycode"]) as Key, false)
+	elif kind == "mouse_button" or kind == "mouse_click":
+		var pos: Vector2 = spec["position"] as Vector2 if bool(spec.get("has_position", false)) else _virtual_mouse_position
+		_inject_mouse_button(int(spec["button"]) as MouseButton, pos, false, false, bool(spec.get("warp_mouse", false)))
+
+
+func _inject_action(action_name: String, pressed: bool, strength: float) -> void:
+	var ev: InputEventAction = InputEventAction.new()
+	ev.action = StringName(action_name)
+	ev.pressed = pressed
+	ev.strength = clampf(strength, 0.0, 1.0) if pressed else 0.0
+	if pressed:
+		_held_actions[action_name] = ev.strength
+	else:
+		_held_actions.erase(action_name)
+	Input.parse_input_event(ev)
+	Input.flush_buffered_events()
+
+
+func _inject_key(key_name: String, keycode: Key, pressed: bool) -> void:
+	var ev: InputEventKey = InputEventKey.new()
+	ev.keycode = keycode
+	ev.physical_keycode = keycode
+	ev.pressed = pressed
+	ev.echo = false
+	if pressed:
+		_held_keys[key_name] = keycode
+	else:
+		_held_keys.erase(key_name)
+	Input.parse_input_event(ev)
+	Input.flush_buffered_events()
+
+
+func _ensure_mouse_entered() -> void:
+	if _mouse_entered_sent:
+		return
+	_mouse_entered_sent = true
+	var root_vp: Viewport = _get_root_viewport()
+	if root_vp != null:
+		root_vp.notification(Viewport.NOTIFICATION_VP_MOUSE_ENTER)
+
+
+func _inject_mouse_motion(pos: Vector2, relative: Vector2, warp_mouse: bool) -> void:
+	_ensure_mouse_entered()
+	if warp_mouse:
+		Input.warp_mouse(pos)
+	var ev: InputEventMouseMotion = InputEventMouseMotion.new()
+	ev.position = pos
+	ev.global_position = pos
+	ev.relative = relative
+	ev.button_mask = _current_mouse_button_mask()
+	_set_virtual_mouse_position(pos)
+	Input.parse_input_event(ev)
+	Input.flush_buffered_events()
+
+
+func _inject_mouse_button(
+	button: MouseButton,
+	pos: Vector2,
+	pressed: bool,
+	double_click: bool,
+	warp_mouse: bool
+) -> void:
+	_ensure_mouse_entered()
+	if warp_mouse:
+		Input.warp_mouse(pos)
+	_set_virtual_mouse_position(pos)
+	var is_wheel: bool = button == MOUSE_BUTTON_WHEEL_UP or button == MOUSE_BUTTON_WHEEL_DOWN
+	if not is_wheel:
+		if pressed:
+			_held_mouse_buttons[button] = pos
+		else:
+			_held_mouse_buttons.erase(button)
+	var ev: InputEventMouseButton = InputEventMouseButton.new()
+	ev.button_index = button
+	ev.position = pos
+	ev.global_position = pos
+	ev.pressed = pressed
+	ev.double_click = double_click
+	ev.button_mask = _current_mouse_button_mask()
+	Input.parse_input_event(ev)
+	Input.flush_buffered_events()
+
+
+func _set_virtual_mouse_position(pos: Vector2) -> void:
+	_virtual_mouse_position = pos
+	if _owner != null and is_instance_valid(_owner) and _owner.has_method("set_virtual_mouse_position"):
+		_owner.call("set_virtual_mouse_position", pos)
+
+
+func _current_mouse_button_mask() -> MouseButtonMask:
+	var mask: int = 0
+	if _held_mouse_buttons.has(MOUSE_BUTTON_LEFT):
+		mask |= MOUSE_BUTTON_MASK_LEFT
+	if _held_mouse_buttons.has(MOUSE_BUTTON_RIGHT):
+		mask |= MOUSE_BUTTON_MASK_RIGHT
+	if _held_mouse_buttons.has(MOUSE_BUTTON_MIDDLE):
+		mask |= MOUSE_BUTTON_MASK_MIDDLE
+	return mask as MouseButtonMask
+
+
+func _get_root_viewport() -> Viewport:
+	if _owner == null or not is_instance_valid(_owner):
+		return null
+	var tree: SceneTree = _owner.get_tree()
+	if tree != null:
+		return tree.root
+	return _owner.get_viewport()
+
+
+func _compile_sequence_steps(raw_steps: Array) -> Dictionary:
+	var compiled: Array[Dictionary] = []
+	var cursor_ms: float = 0.0
+	var tps: float = maxf(1.0, float(Engine.physics_ticks_per_second))
+	var min_end_tick: int = 0
+	var min_end_ms: int = 0
+
+	for i: int in range(raw_steps.size()):
+		var raw: Variant = raw_steps[i]
+		if not (raw is Dictionary):
+			return {"ok": false, "error": _make_error(
+				ERR_INVALID_INPUT,
+				"INVALID_INPUT: Step %d must be an object" % i,
+				"INVALID_INPUT"
+			)}
+		var step_dict: Dictionary = raw as Dictionary
+		var step_type: String = str(step_dict.get("type", "")).strip_edges()
+		if not VALID_STEP_TYPES.has(step_type):
+			return {"ok": false, "error": _make_error(
+				ERR_INVALID_INPUT,
+				"INVALID_INPUT: Step %d has unknown type '%s'" % [i, step_type],
+				"INVALID_INPUT"
+			)}
+
+		var use_ms: bool = false
+		var at_tick: int = 0
+		var at_ms: int = 0
+		if step_dict.has("at_tick") and _is_number(step_dict["at_tick"]):
+			at_tick = maxi(0, int(step_dict["at_tick"]))
+			cursor_ms = float(at_tick) * (1000.0 / tps)
+			at_ms = int(round(cursor_ms))
+		elif step_dict.has("delay_ms") and _is_number(step_dict["delay_ms"]):
+			var delay_val: float = maxf(0.0, float(step_dict["delay_ms"]))
+			cursor_ms += delay_val
+			use_ms = true
+			at_ms = int(round(cursor_ms))
+			at_tick = int(round(cursor_ms * tps / 1000.0))
+		else:
+			at_ms = int(round(cursor_ms))
+			at_tick = int(round(cursor_ms * tps / 1000.0))
+
+		var entry: Dictionary = {
+			"orig_index": i,
+			"type": step_type,
+			"use_ms": use_ms,
+			"at_tick": at_tick,
+			"at_ms": at_ms,
+		}
+
+		if use_ms:
+			min_end_ms = maxi(min_end_ms, at_ms)
+		else:
+			min_end_tick = maxi(min_end_tick, at_tick)
+
+		if step_type == "capture":
+			entry["label"] = str(step_dict.get("label", ""))
+			var raw_ov: Variant = step_dict.get("view_override", null)
+			entry["view_override"] = raw_ov as Dictionary if (raw_ov is Dictionary) else {}
+			entry["jpeg_quality"] = float(step_dict.get("jpeg_quality", 0.75)) if _is_number(step_dict.get("jpeg_quality", null)) else 0.75
+		elif step_type != "wait":
+			var spec_dict: Dictionary = step_dict.duplicate(true)
+			spec_dict["kind"] = step_type
+			var prepared: Dictionary = _prepare_input_spec(spec_dict)
+			if not bool(prepared.get("ok", false)):
+				return prepared
+			var spec: Dictionary = prepared["spec"] as Dictionary
+			var warp_err: Dictionary = _check_warp_permission(bool(spec.get("warp_mouse", false)))
+			if not warp_err.is_empty():
+				return {"ok": false, "error": warp_err}
+			entry["spec"] = spec
+
+		compiled.append(entry)
+
+	compiled.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+		var ta: int = int(a["at_ms"])
+		var tb: int = int(b["at_ms"])
+		if ta != tb:
+			return ta < tb
+		return int(a["orig_index"]) < int(b["orig_index"])
+	)
+	return {
+		"ok": true,
+		"steps": compiled,
+		"min_end_tick": min_end_tick,
+		"min_end_ms": min_end_ms,
+	}
+
+
+func _prepare_input_spec(params: Dictionary) -> Dictionary:
+	var kind: String = str(params.get("kind", "")).strip_edges()
+	if not VALID_KINDS.has(kind):
+		return {"ok": false, "error": _make_error(
+			ERR_INVALID_INPUT,
+			"INVALID_INPUT: Unsupported input kind '%s'" % kind,
+			"INVALID_INPUT"
+		)}
+
+	var raw_mode: Variant = params.get("mode", null)
+	var mode: String = "tap"
+	if raw_mode is String and not (raw_mode as String).strip_edges().is_empty():
+		mode = (raw_mode as String).strip_edges()
+	if not VALID_MODES.has(mode):
+		return {"ok": false, "error": _make_error(
+			ERR_INVALID_INPUT,
+			"INVALID_INPUT: Unsupported input mode '%s'" % mode,
+			"INVALID_INPUT"
+		)}
+
+	var warp_mouse: bool = false
+	var raw_warp: Variant = params.get("warp_mouse", false)
+	if raw_warp is bool:
+		warp_mouse = raw_warp as bool
+
+	var spec: Dictionary = {
+		"kind": kind,
+		"mode": mode,
+		"warp_mouse": warp_mouse,
+	}
+
+	var has_ticks: bool = params.has("duration_ticks") and _is_number(params["duration_ticks"])
+	var has_ms: bool = params.has("duration_ms") and _is_number(params["duration_ms"])
+	if has_ticks:
+		spec["duration_ticks"] = clampi(int(params["duration_ticks"]), 1, MAX_DURATION_TICKS)
+		spec["use_ms"] = false
+	elif has_ms:
+		spec["duration_ms"] = clampi(int(params["duration_ms"]), 1, MAX_DURATION_MS)
+		spec["use_ms"] = true
+	else:
+		spec["duration_ticks"] = DEFAULT_HOLD_TICKS if mode == "hold" else DEFAULT_TAP_TICKS
+		spec["use_ms"] = false
+
+	if kind == "action":
+		var action_name: String = str(params.get("action", "")).strip_edges()
+		if action_name.is_empty():
+			return {"ok": false, "error": _make_error(
+				ERR_INVALID_INPUT,
+				"INVALID_INPUT: 'action' is required for kind='action'",
+				"INVALID_INPUT"
+			)}
+		if not InputMap.has_action(StringName(action_name)):
+			return {"ok": false, "error": _make_error(
+				ERR_INVALID_INPUT,
+				"INVALID_INPUT: Unknown input action '%s'" % action_name,
+				"INVALID_INPUT"
+			)}
+		spec["action"] = action_name
+		spec["strength"] = clampf(float(params.get("strength", 1.0)), 0.0, 1.0) if _is_number(params.get("strength", null)) else 1.0
+	elif kind == "key":
+		var key_name: String = str(params.get("key", "")).strip_edges()
+		if key_name.is_empty():
+			return {"ok": false, "error": _make_error(
+				ERR_INVALID_INPUT,
+				"INVALID_INPUT: 'key' is required for kind='key'",
+				"INVALID_INPUT"
+			)}
+		var kc: Key = _resolve_key(key_name)
+		if kc == KEY_NONE:
+			return {"ok": false, "error": _make_error(
+				ERR_INVALID_INPUT,
+				"INVALID_INPUT: Unknown key '%s'" % key_name,
+				"INVALID_INPUT"
+			)}
+		spec["key"] = key_name
+		spec["keycode"] = kc
+	elif kind == "mouse_move":
+		var has_pos: bool = _is_vec2_array(params.get("position", null))
+		var has_delta: bool = _is_vec2_array(params.get("delta", null))
+		if not has_pos and not has_delta:
+			return {"ok": false, "error": _make_error(
+				ERR_INVALID_INPUT,
+				"INVALID_INPUT: 'mouse_move' requires 'position' or 'delta'",
+				"INVALID_INPUT"
+			)}
+		spec["has_position"] = has_pos
+		spec["has_delta"] = has_delta
+		spec["position"] = _to_vec2(params.get("position", null))
+		spec["delta"] = _to_vec2(params.get("delta", null))
+	elif kind == "mouse_button" or kind == "mouse_click":
+		var btn: MouseButton = _parse_mouse_button(params.get("button", "left"))
+		if btn == MOUSE_BUTTON_NONE:
+			return {"ok": false, "error": _make_error(
+				ERR_INVALID_INPUT,
+				"INVALID_INPUT: Unsupported mouse button '%s'" % str(params.get("button", "")),
+				"INVALID_INPUT"
+			)}
+		spec["button"] = btn
+		spec["has_position"] = _is_vec2_array(params.get("position", null))
+		spec["position"] = _to_vec2(params.get("position", null))
+	elif kind == "mouse_drag":
+		var drag_btn: MouseButton = _parse_mouse_button(params.get("button", "left"))
+		if drag_btn == MOUSE_BUTTON_NONE:
+			return {"ok": false, "error": _make_error(
+				ERR_INVALID_INPUT,
+				"INVALID_INPUT: Unsupported mouse button '%s'" % str(params.get("button", "")),
+				"INVALID_INPUT"
+			)}
+		var raw_to: Variant = params.get("to", params.get("position", null))
+		var has_to: bool = _is_vec2_array(raw_to)
+		var has_delta: bool = _is_vec2_array(params.get("delta", null))
+		if not has_to and not has_delta:
+			return {"ok": false, "error": _make_error(
+				ERR_INVALID_INPUT,
+				"INVALID_INPUT: 'mouse_drag' requires 'position' (or 'to') or 'delta'",
+				"INVALID_INPUT"
+			)}
+		spec["button"] = drag_btn
+		spec["has_from"] = _is_vec2_array(params.get("from", null))
+		spec["from_pos"] = _to_vec2(params.get("from", null))
+		spec["has_to"] = has_to
+		spec["to_pos"] = _to_vec2(raw_to)
+		spec["delta"] = _to_vec2(params.get("delta", null))
+		if not has_ticks and not has_ms:
+			spec["duration_ticks"] = DEFAULT_DRAG_TICKS
+	elif kind == "mouse_wheel":
+		var wheel_btn: MouseButton = MOUSE_BUTTON_NONE
+		if params.has("button") and params["button"] != null:
+			wheel_btn = _parse_mouse_button(params["button"])
+		elif _is_vec2_array(params.get("delta", null)):
+			var d: Vector2 = _to_vec2(params.get("delta", null))
+			wheel_btn = MOUSE_BUTTON_WHEEL_UP if d.y >= 0.0 else MOUSE_BUTTON_WHEEL_DOWN
+		else:
+			wheel_btn = MOUSE_BUTTON_WHEEL_UP
+		if wheel_btn != MOUSE_BUTTON_WHEEL_UP and wheel_btn != MOUSE_BUTTON_WHEEL_DOWN:
+			return {"ok": false, "error": _make_error(
+				ERR_INVALID_INPUT,
+				"INVALID_INPUT: 'mouse_wheel' requires wheel_up/wheel_down or delta",
+				"INVALID_INPUT"
+			)}
+		spec["button"] = wheel_btn
+		spec["has_position"] = _is_vec2_array(params.get("position", null))
+		spec["position"] = _to_vec2(params.get("position", null))
+
+	return {"ok": true, "spec": spec}
+
+
+static func _is_timed_input(kind: String, mode: String) -> bool:
+	if kind == "mouse_drag":
+		return true
+	if kind == "mouse_move" or kind == "mouse_wheel":
+		return false
+	return mode == "tap" or mode == "hold" or mode == "double_tap"
+
+
+static func _check_warp_permission(warp_mouse: bool) -> Dictionary:
+	if not warp_mouse:
+		return {}
+	if bool(ProjectSettings.get_setting("godot_livemcp/security/allow_warp_mouse", false)):
+		return {}
+	return _make_error(
+		ERR_PERMISSION_DENIED,
+		"PERMISSION_DENIED: OS cursor warping is disabled (godot_livemcp/security/allow_warp_mouse is false)",
+		"PERMISSION_DENIED"
+	)
+
+
+static func _resolve_key(key_name: String) -> Key:
+	var trimmed: String = key_name.strip_edges()
+	var kc: Key = OS.find_keycode_from_string(trimmed)
+	if kc != KEY_NONE:
+		return kc
+	match trimmed.to_lower():
+		"space", "spacebar":
+			return KEY_SPACE
+		"enter", "return":
+			return KEY_ENTER
+		"esc", "escape":
+			return KEY_ESCAPE
+		"shift":
+			return KEY_SHIFT
+		"ctrl", "control":
+			return KEY_CTRL
+		"alt":
+			return KEY_ALT
+		"tab":
+			return KEY_TAB
+		"backspace":
+			return KEY_BACKSPACE
+		"up":
+			return KEY_UP
+		"down":
+			return KEY_DOWN
+		"left":
+			return KEY_LEFT
+		"right":
+			return KEY_RIGHT
+		_:
+			return KEY_NONE
+
+
+static func _parse_mouse_button(raw: Variant) -> MouseButton:
+	if raw is int or (raw is float and is_finite(float(raw))):
+		var code: int = int(raw)
+		match code:
+			1:
+				return MOUSE_BUTTON_LEFT
+			2:
+				return MOUSE_BUTTON_RIGHT
+			3:
+				return MOUSE_BUTTON_MIDDLE
+			4:
+				return MOUSE_BUTTON_WHEEL_UP
+			5:
+				return MOUSE_BUTTON_WHEEL_DOWN
+			_:
+				return MOUSE_BUTTON_NONE
+	if raw is String:
+		match (raw as String).strip_edges().to_lower():
+			"left", "primary":
+				return MOUSE_BUTTON_LEFT
+			"right", "secondary":
+				return MOUSE_BUTTON_RIGHT
+			"middle":
+				return MOUSE_BUTTON_MIDDLE
+			"wheel_up", "scroll_up":
+				return MOUSE_BUTTON_WHEEL_UP
+			"wheel_down", "scroll_down":
+				return MOUSE_BUTTON_WHEEL_DOWN
+	return MOUSE_BUTTON_NONE
+
+
+static func _mouse_button_label(button: int) -> String:
+	match button:
+		MOUSE_BUTTON_LEFT:
+			return "left"
+		MOUSE_BUTTON_RIGHT:
+			return "right"
+		MOUSE_BUTTON_MIDDLE:
+			return "middle"
+		MOUSE_BUTTON_WHEEL_UP:
+			return "wheel_up"
+		MOUSE_BUTTON_WHEEL_DOWN:
+			return "wheel_down"
+		_:
+			return str(button)
+
+
+static func _is_number(value: Variant) -> bool:
+	return (value is int or value is float) and not (value is bool) and is_finite(float(value))
+
+
+static func _to_int(value: Variant, fallback: int) -> int:
+	if _is_number(value):
+		return int(value)
+	return fallback
+
+
+static func _is_vec2_array(value: Variant) -> bool:
+	if not (value is Array):
+		return false
+	var arr: Array = value as Array
+	return arr.size() >= 2 and _is_number(arr[0]) and _is_number(arr[1])
+
+
+static func _to_vec2(value: Variant) -> Vector2:
+	if _is_vec2_array(value):
+		var arr: Array = value as Array
+		return Vector2(float(arr[0]), float(arr[1]))
+	return Vector2.ZERO
+
+
+static func _now_unix_ms() -> int:
+	return int(round(Time.get_unix_time_from_system() * 1000.0))
+
+
+static func _make_error(code: int, message: String, rpc_code: String) -> Dictionary:
+	return {
+		"code": code,
+		"message": message,
+		"data": {"code": rpc_code},
+	}

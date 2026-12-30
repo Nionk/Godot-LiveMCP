@@ -103,6 +103,7 @@ class ViewerWebServer:
         self._latest_raw_frame: bytes | None = None
         self._stopping = False
         self._peek_lock = asyncio.Lock()
+        self._pause_lock = asyncio.Lock()
 
     @property
     def viewer_token(self) -> str:
@@ -513,6 +514,41 @@ class ViewerWebServer:
             self._schedule_task(self._handle_camera_peek(client, config))
         elif msg_type == "return_to_agent_view":
             self._schedule_task(self._handle_return_to_agent_view(client))
+        elif msg_type == "pause_agent":
+            self._schedule_task(self._handle_pause_agent(client))
+        elif msg_type == "resume_agent":
+            self._schedule_task(self._handle_resume_agent(client))
+
+    async def _handle_pause_agent(self, client: _WsClientState) -> None:
+        async with self._pause_lock:
+            self._pause_gate.pause()
+            if self._session.is_connected:
+                try:
+                    await self._session.rpc("input.cancel_all", {}, timeout=5.0)
+                except (GodotClientError, GodotRpcError) as exc:
+                    client.enqueue_text(json.dumps({"type": "error", "error": str(exc)}))
+            self.broadcast_event(
+                {
+                    "method": "event.viewer_status",
+                    "params": {
+                        "paused": self._pause_gate.paused,
+                        "peek_active": self._pause_gate.peek_active,
+                    },
+                }
+            )
+
+    async def _handle_resume_agent(self, _client: _WsClientState) -> None:
+        async with self._pause_lock:
+            self._pause_gate.resume()
+            self.broadcast_event(
+                {
+                    "method": "event.viewer_status",
+                    "params": {
+                        "paused": self._pause_gate.paused,
+                        "peek_active": self._pause_gate.peek_active,
+                    },
+                }
+            )
 
     async def _handle_camera_peek(
         self,
