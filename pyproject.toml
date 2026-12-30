@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=75.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "godot-livemcp"
+version = "0.1.0"
+description = "Live visual runtime MCP bridge and web viewer for Godot 4.4+"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+authors = [
+    { name = "Nionk" },
+]
+dependencies = [
+    "mcp>=1.9",
+    "aiohttp>=3.11",
+    "pillow>=11.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.25",
+    "playwright>=1.50",
+]
+
+[project.scripts]
+godot-livemcp = "godot_livemcp.cli:main"
+
+[tool.setuptools]
+package-dir = { "" = "server/src" }
+
+[tool.setuptools.packages.find]
+where = ["server/src"]
+
+[tool.setuptools.package-data]
+godot_livemcp = ["viewer/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
