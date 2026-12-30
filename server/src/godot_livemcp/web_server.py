@@ -10,6 +10,7 @@ import mimetypes
 import os
 import shutil
 import subprocess
+import time
 import webbrowser
 from collections import deque
 from pathlib import Path
@@ -21,7 +22,7 @@ from godot_livemcp.config import ServerConfig, generate_token
 from godot_livemcp.frame_buffer import FrameRingBuffer, export_clip
 from godot_livemcp.godot_client import GodotClientError, GodotRpcError, GodotSessionManager
 from godot_livemcp.pause_gate import PauseGate
-from godot_livemcp.protocol import MAX_FRAME_BYTES, ProtocolError, decode_gav1
+from godot_livemcp.protocol import MAX_FRAME_BYTES, Gav1Frame, ProtocolError, decode_gav1
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +33,10 @@ _MJPG_QUEUE_SIZE = 2
 _MJPG_POLL_INTERVAL_S = 0.1
 _WS_FRAME_QUEUE_SIZE = 2
 _WS_TEXT_QUEUE_SIZE = 64
+_MAX_ACTIVITY_HISTORY = 100
+_MAX_LOG_HISTORY = 200
+_TELEMETRY_INITIAL_DELAY_S = 0.6
+_TELEMETRY_POLL_INTERVAL_S = 1.0
 _VIEWER_DIR = Path(__file__).resolve().parent / "viewer"
 _APP_BROWSER_CANDIDATES = (
     "chrome",
@@ -104,6 +109,21 @@ class ViewerWebServer:
         self._stopping = False
         self._peek_lock = asyncio.Lock()
         self._pause_lock = asyncio.Lock()
+
+        self._activity_history: deque[dict[str, Any]] = deque(maxlen=_MAX_ACTIVITY_HISTORY)
+        self._next_activity_id: int = 1
+        self._log_history: deque[dict[str, Any]] = deque(maxlen=_MAX_LOG_HISTORY)
+        self._latest_telemetry: dict[str, Any] | None = None
+        self._telemetry_task: asyncio.Task[None] | None = None
+
+        self._recording: bool = False
+        self._recording_started_at: float = 0.0
+        self._last_recorded_at: float = 0.0
+        self._recording_frames: list[Gav1Frame] = []
+        self._recording_max_frames: int = max(
+            1, int(config.clip_fps) * int(config.clip_max_seconds)
+        )
+        self._recording_min_interval_s: float = 1.0 / max(1, int(config.clip_fps))
 
     @property
     def viewer_token(self) -> str:
@@ -185,6 +205,12 @@ class ViewerWebServer:
     async def stop(self) -> None:
         self._stopping = True
         self._stream_active_requested = False
+        self._recording = False
+
+        telemetry_task = self._telemetry_task
+        self._telemetry_task = None
+        if telemetry_task is not None and not telemetry_task.done():
+            telemetry_task.cancel()
 
         self._session.set_viewer_url(None)
         self._session.set_frame_callback(None)
@@ -214,7 +240,9 @@ class ViewerWebServer:
         for task in tasks:
             if not task.done():
                 task.cancel()
-        all_tasks = [*tasks, *writer_tasks]
+        all_tasks: list[asyncio.Task[Any]] = [*tasks, *writer_tasks]
+        if telemetry_task is not None:
+            all_tasks.append(telemetry_task)
         if all_tasks:
             await asyncio.gather(*all_tasks, return_exceptions=True)
 
@@ -228,6 +256,34 @@ class ViewerWebServer:
             except Exception:
                 pass
 
+    def record_activity(
+        self,
+        tool_name: str,
+        args_summary: str,
+        duration_ms: float,
+        status: str = "ok",
+    ) -> dict[str, Any]:
+        entry: dict[str, Any] = {
+            "id": self._next_activity_id,
+            "timestamp_ms": int(time.time() * 1000),
+            "tool": str(tool_name),
+            "args_summary": str(args_summary)[:240],
+            "duration_ms": round(max(0.0, float(duration_ms)), 1),
+            "status": str(status),
+        }
+        self._next_activity_id += 1
+        self._activity_history.append(entry)
+        self._enqueue_event({"method": "event.activity", "params": entry})
+        return entry
+
+    def update_telemetry(self, snapshot: dict[str, Any]) -> None:
+        if not isinstance(snapshot, dict):
+            return
+        if not any(k in snapshot for k in ("performance", "custom_providers", "physics_tick")):
+            return
+        self._latest_telemetry = dict(snapshot)
+        self._enqueue_event({"method": "event.telemetry", "params": self._latest_telemetry})
+
     def broadcast_frame(self, frame_bytes: bytes) -> None:
         self._latest_raw_frame = frame_bytes
         for ws, client in list(self._ws_clients.items()):
@@ -237,31 +293,61 @@ class ViewerWebServer:
                 continue
             client.enqueue_frame(frame_bytes)
 
+        decoded: Gav1Frame | None = None
+        if self._recording:
+            now = time.monotonic()
+            elapsed = now - self._recording_started_at
+            if (
+                elapsed >= float(self._config.clip_max_seconds)
+                or len(self._recording_frames) >= self._recording_max_frames
+            ):
+                self._stop_recording_state(auto_stopped=True)
+            elif (
+                not self._recording_frames
+                or (now - self._last_recorded_at) >= self._recording_min_interval_s
+            ):
+                try:
+                    decoded = decode_gav1(frame_bytes)
+                except ProtocolError as exc:
+                    logger.warning("Skipping corrupt GAV1 frame during recording: %s", exc)
+                else:
+                    self._recording_frames.append(decoded)
+                    self._last_recorded_at = now
+                    if len(self._recording_frames) >= self._recording_max_frames:
+                        self._stop_recording_state(auto_stopped=True)
+
         if self._mjpg_clients:
-            try:
-                decoded = decode_gav1(frame_bytes)
-            except ProtocolError as exc:
-                logger.warning("Skipping corrupt GAV1 frame for MJPG stream: %s", exc)
-                return
+            if decoded is None:
+                try:
+                    decoded = decode_gav1(frame_bytes)
+                except ProtocolError as exc:
+                    logger.warning("Skipping corrupt GAV1 frame for MJPG stream: %s", exc)
+                    return
             for queue in list(self._mjpg_clients):
                 self._enqueue_drop_oldest(queue, decoded.jpeg_bytes)
 
     def broadcast_event(self, event: dict[str, Any]) -> None:
         reset_peek_event: dict[str, Any] | None = None
-        if isinstance(event, dict) and event.get("method") == "event.connection_status":
+        if isinstance(event, dict):
+            method = event.get("method")
             params = event.get("params")
-            status = params.get("status") if isinstance(params, dict) else None
-            if status in ("disconnected", "reconnecting", "connected") and self._pause_gate.peek_active:
-                self._pause_gate.set_peek(False)
-                reset_peek_event = {
-                    "method": "event.viewer_status",
-                    "params": {
-                        "paused": self._pause_gate.paused,
-                        "peek_active": self._pause_gate.peek_active,
-                    },
-                }
-            if status == "connected" and not self._stopping:
-                self._schedule_task(self.sync_stream_state())
+            if method == "event.log" and isinstance(params, dict):
+                self._log_history.append(dict(params))
+            elif method == "event.telemetry" and isinstance(params, dict):
+                self._latest_telemetry = dict(params)
+            elif method == "event.connection_status":
+                status = params.get("status") if isinstance(params, dict) else None
+                if status in ("disconnected", "reconnecting", "connected") and self._pause_gate.peek_active:
+                    self._pause_gate.set_peek(False)
+                    reset_peek_event = {
+                        "method": "event.viewer_status",
+                        "params": {
+                            "paused": self._pause_gate.paused,
+                            "peek_active": self._pause_gate.peek_active,
+                        },
+                    }
+                if status == "connected" and not self._stopping:
+                    self._schedule_task(self.sync_stream_state())
 
         self._enqueue_event(event)
         if reset_peek_event is not None:
@@ -451,18 +537,31 @@ class ViewerWebServer:
                     await ws.close(code=_WS_CLOSE_UNAUTHORIZED, message=b"Unauthorized")
                 return ws
 
+        raw_session_info = getattr(self._session, "session_info", None)
+        session_info = raw_session_info if isinstance(raw_session_info, dict) else {}
         await ws.send_json(
             {
                 "type": "auth_ok",
                 "connected": self._session.is_connected,
+                "headless": bool(session_info.get("headless", False)),
+                "project_name": str(session_info.get("project_name", "")),
+                "renderer": str(session_info.get("renderer", "")),
+                "godot_version": str(session_info.get("godot_version", "")),
                 "paused": self._pause_gate.paused,
                 "peek_active": self._pause_gate.peek_active,
+                "recording": self._recording,
+                "clip_fps": self._config.clip_fps,
+                "clip_max_seconds": self._config.clip_max_seconds,
+                "activity": list(self._activity_history),
+                "logs": list(self._log_history),
+                "telemetry": self._latest_telemetry,
             }
         )
 
         client = _WsClientState(ws)
         client.writer_task = asyncio.create_task(self._ws_writer_loop(client))
         self._ws_clients[ws] = client
+        self._ensure_telemetry_poller()
         try:
             await self._on_stream_client_added()
             async for msg in ws:
@@ -472,6 +571,8 @@ class ViewerWebServer:
                     break
         finally:
             self._ws_clients.pop(ws, None)
+            if not self._ws_clients:
+                self._stop_telemetry_poller()
             client.close_queue()
             if client.writer_task is not None and not client.writer_task.done():
                 client.writer_task.cancel()
@@ -518,6 +619,177 @@ class ViewerWebServer:
             self._schedule_task(self._handle_pause_agent(client))
         elif msg_type == "resume_agent":
             self._schedule_task(self._handle_resume_agent(client))
+        elif msg_type == "record_start":
+            self._start_recording_state()
+        elif msg_type == "record_stop":
+            self._stop_recording_state(auto_stopped=False)
+        elif msg_type == "request_telemetry":
+            self._schedule_task(self._handle_request_telemetry(client))
+        elif msg_type == "request_logs":
+            self._schedule_task(self._handle_request_logs(client))
+
+    def _start_recording_state(self) -> None:
+        self._recording_frames = []
+        self._recording = True
+        self._recording_started_at = time.monotonic()
+        self._last_recorded_at = 0.0
+        self.broadcast_event(
+            {
+                "method": "event.recording_status",
+                "params": {
+                    "recording": True,
+                    "frame_count": 0,
+                    "duration_s": 0.0,
+                    "fps": self._config.clip_fps,
+                    "max_seconds": self._config.clip_max_seconds,
+                    "auto_stopped": False,
+                    "ready": False,
+                },
+            }
+        )
+
+    def _stop_recording_state(self, *, auto_stopped: bool) -> None:
+        was_recording = self._recording
+        self._recording = False
+        duration_s = (
+            round(max(0.0, time.monotonic() - self._recording_started_at), 2)
+            if self._recording_started_at > 0.0
+            else 0.0
+        )
+        if not self._recording_frames:
+            latest = self._frame_buffer.latest()
+            if latest is not None:
+                self._recording_frames.append(latest)
+        if not was_recording and not self._recording_frames:
+            return
+        self.broadcast_event(
+            {
+                "method": "event.recording_status",
+                "params": {
+                    "recording": False,
+                    "frame_count": len(self._recording_frames),
+                    "duration_s": duration_s,
+                    "fps": self._config.clip_fps,
+                    "max_seconds": self._config.clip_max_seconds,
+                    "auto_stopped": bool(auto_stopped),
+                    "ready": len(self._recording_frames) > 0,
+                },
+            }
+        )
+
+    def _ensure_telemetry_poller(self) -> None:
+        if self._stopping:
+            return
+        if self._telemetry_task is None or self._telemetry_task.done():
+            self._telemetry_task = asyncio.create_task(self._telemetry_poll_loop())
+
+    def _stop_telemetry_poller(self) -> None:
+        task = self._telemetry_task
+        self._telemetry_task = None
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def _telemetry_poll_loop(self) -> None:
+        try:
+            await asyncio.sleep(_TELEMETRY_INITIAL_DELAY_S)
+            while not self._stopping and self._ws_clients:
+                if self._session.is_connected:
+                    try:
+                        snap = await self._session.rpc(
+                            "telemetry.snapshot",
+                            {
+                                "include_performance": True,
+                                "include_custom": True,
+                                "snapshot_at_physics_end": False,
+                            },
+                            timeout=3.0,
+                        )
+                    except (GodotClientError, GodotRpcError):
+                        snap = None
+                    except Exception:
+                        snap = None
+                    if isinstance(snap, dict):
+                        self.update_telemetry(snap)
+                await asyncio.sleep(_TELEMETRY_POLL_INTERVAL_S)
+        except asyncio.CancelledError:
+            raise
+
+    async def _handle_request_telemetry(self, client: _WsClientState) -> None:
+        if not self._session.is_connected:
+            if self._latest_telemetry is not None:
+                payload = json.dumps(
+                    {
+                        "type": "event",
+                        "event": {"method": "event.telemetry", "params": self._latest_telemetry},
+                    },
+                    separators=(",", ":"),
+                )
+                client.enqueue_text(payload)
+            return
+        try:
+            snap = await self._session.rpc(
+                "telemetry.snapshot",
+                {
+                    "include_performance": True,
+                    "include_custom": True,
+                    "snapshot_at_physics_end": False,
+                },
+                timeout=3.0,
+            )
+        except (GodotClientError, GodotRpcError):
+            return
+        if isinstance(snap, dict) and any(
+            k in snap for k in ("performance", "custom_providers", "physics_tick")
+        ):
+            self._latest_telemetry = dict(snap)
+            payload = json.dumps(
+                {
+                    "type": "event",
+                    "event": {"method": "event.telemetry", "params": self._latest_telemetry},
+                },
+                separators=(",", ":"),
+            )
+            client.enqueue_text(payload)
+
+    async def _handle_request_logs(self, client: _WsClientState) -> None:
+        entries: list[dict[str, Any]] = []
+        if self._session.is_connected:
+            try:
+                res = await self._session.rpc(
+                    "logs.get",
+                    {"since_id": 0, "level": "all", "limit": 100},
+                    timeout=3.0,
+                )
+                raw_entries = res.get("entries") if isinstance(res, dict) else None
+                if isinstance(raw_entries, list) and raw_entries:
+                    entries = [e for e in raw_entries if isinstance(e, dict)]
+            except (GodotClientError, GodotRpcError):
+                entries = []
+
+        if not entries:
+            get_proc_logs = getattr(self._session, "get_process_logs", None)
+            if callable(get_proc_logs):
+                proc_raw = get_proc_logs(since_id=0)
+                if isinstance(proc_raw, list):
+                    entries = [e for e in proc_raw[-100:] if isinstance(e, dict)]
+
+        if self._log_history:
+            seen_ids = {int(e.get("id", -1)) for e in entries if "id" in e}
+            for item in self._log_history:
+                item_id = int(item.get("id", -1)) if "id" in item else -1
+                if item_id < 0 or item_id not in seen_ids:
+                    entries.append(dict(item))
+                    if item_id >= 0:
+                        seen_ids.add(item_id)
+
+        payload = json.dumps(
+            {
+                "type": "event",
+                "event": {"method": "event.logs_snapshot", "params": {"entries": entries[-200:]}},
+            },
+            separators=(",", ":"),
+        )
+        client.enqueue_text(payload)
 
     async def _handle_pause_agent(self, client: _WsClientState) -> None:
         async with self._pause_lock:
@@ -574,15 +846,17 @@ class ViewerWebServer:
                         "paused": self._pause_gate.paused,
                         "peek_active": self._pause_gate.peek_active,
                         "peek_config": result.get("human_peek_config"),
+                        "effective_config": result.get("effective_config"),
                     },
                 }
             )
 
     async def _handle_return_to_agent_view(self, client: _WsClientState) -> None:
         async with self._peek_lock:
+            result: dict[str, Any] = {}
             if self._session.is_connected:
                 try:
-                    await self._session.rpc("view.clear_peek", {}, timeout=5.0)
+                    result = await self._session.rpc("view.clear_peek", {}, timeout=5.0)
                 except (GodotClientError, GodotRpcError) as exc:
                     client.enqueue_text(json.dumps({"type": "error", "error": str(exc)}))
                     return
@@ -593,6 +867,7 @@ class ViewerWebServer:
                     "params": {
                         "paused": self._pause_gate.paused,
                         "peek_active": self._pause_gate.peek_active,
+                        "effective_config": result.get("effective_config"),
                     },
                 }
             )
@@ -681,8 +956,12 @@ class ViewerWebServer:
         except (TypeError, ValueError):
             return web.json_response({"error": "Invalid fps or seconds parameter"}, status=400)
 
-        frame_count = max(1, int(round(fps * seconds)))
-        frames = self._frame_buffer.recent(frame_count)
+        use_recording = bool(body.get("use_recording", False))
+        if use_recording and self._recording_frames:
+            frames = list(self._recording_frames)
+        else:
+            frame_count = max(1, int(round(fps * seconds)))
+            frames = self._frame_buffer.recent(frame_count)
         if not frames:
             return web.json_response({"error": "No frames buffered for clip export"}, status=404)
 
@@ -697,6 +976,7 @@ class ViewerWebServer:
             headers={
                 "Cache-Control": "no-store",
                 "X-Content-Type-Options": "nosniff",
+                "X-Clip-Frames": str(len(frames)),
                 "Content-Disposition": f'attachment; filename="godot-clip.{fmt}"',
             },
         )

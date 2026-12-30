@@ -3,8 +3,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
-from collections.abc import Callable
-from contextlib import AbstractAsyncContextManager
+import time
+from collections.abc import AsyncIterator, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import Any
 
 from mcp.server.mcpserver import Image, MCPServer
@@ -87,6 +88,33 @@ def _serialize_session(manifest: SessionManifest) -> dict[str, Any]:
     }
 
 
+def _summarize_args(params: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for key, val in params.items():
+        if val is None or val == "" or val == []:
+            continue
+        if "token" in key.lower():
+            continue
+        if isinstance(val, (dict, list)):
+            raw = json.dumps(val, separators=(",", ":"))
+            if len(raw) > 48:
+                raw = raw[:45] + "..."
+            parts.append(f"{key}={raw}")
+        else:
+            text = str(val)
+            if len(text) > 48:
+                text = text[:45] + "..."
+            parts.append(f"{key}={text}")
+    return ", ".join(parts)[:200]
+
+
+class _ActivityTracker:
+    __slots__ = ("status",)
+
+    def __init__(self) -> None:
+        self.status = "ok"
+
+
 def create_mcp_server(
     session: GodotSessionManager,
     web_server: ViewerWebServer,
@@ -103,6 +131,22 @@ def create_mcp_server(
         lifespan=lifespan,
     )
 
+    @asynccontextmanager
+    async def _track(tool_name: str, summary_args: dict[str, Any] | None = None) -> AsyncIterator[_ActivityTracker]:
+        tracker = _ActivityTracker()
+        started = time.monotonic()
+        summary = _summarize_args(summary_args or {})
+        try:
+            yield tracker
+        except Exception:
+            tracker.status = "error"
+            raise
+        finally:
+            elapsed_ms = (time.monotonic() - started) * 1000.0
+            record_fn = getattr(web_server, "record_activity", None)
+            if callable(record_fn):
+                record_fn(tool_name, summary, elapsed_ms, tracker.status)
+
     @mcp.tool()
     async def godot_launch(
         project_path: str,
@@ -112,23 +156,40 @@ def create_mcp_server(
         extra_args: list[str] | None = None,
     ) -> dict[str, Any]:
         """Launch a Godot 4.4+ project and attach the authenticated live bridge."""
-        info = await session.launch(
-            project_path=project_path,
-            scene=scene,
-            godot_path=godot_path,
-            headless=headless,
-            extra_args=extra_args,
-        )
-        await web_server.sync_stream_state()
-        info["viewer_url"] = web_server.viewer_url
-        return info
+        async with _track(
+            "godot_launch",
+            {"scene": scene, "headless": headless},
+        ):
+            info = await session.launch(
+                project_path=project_path,
+                scene=scene,
+                godot_path=godot_path,
+                headless=headless,
+                extra_args=extra_args,
+            )
+            await web_server.sync_stream_state()
+            info["viewer_url"] = web_server.viewer_url
+            web_server.broadcast_event(
+                {
+                    "method": "event.session_info",
+                    "params": {
+                        "connected": True,
+                        "headless": bool(info.get("headless", False)),
+                        "project_name": str(info.get("project_name", "")),
+                        "renderer": str(info.get("renderer", "")),
+                        "godot_version": str(info.get("godot_version", "")),
+                    },
+                }
+            )
+            return info
 
     @mcp.tool()
     async def godot_list_sessions() -> dict[str, Any]:
         """List live local Godot LiveMCP sessions without exposing auth tokens."""
-        manifests = list_live_sessions(prune_stale=True)
-        items = [_serialize_session(manifest) for manifest in manifests]
-        return {"sessions": items, "count": len(items)}
+        async with _track("godot_list_sessions"):
+            manifests = list_live_sessions(prune_stale=True)
+            items = [_serialize_session(manifest) for manifest in manifests]
+            return {"sessions": items, "count": len(items)}
 
     @mcp.tool()
     async def godot_connect(
@@ -138,25 +199,47 @@ def create_mcp_server(
         force_takeover: bool = False,
     ) -> dict[str, Any]:
         """Attach to a running Godot LiveMCP session (such as an F5 editor run)."""
-        info = await session.connect(
-            project_path=project_path,
-            pid=pid,
-            port=port,
-            force_takeover=force_takeover,
-        )
-        await web_server.sync_stream_state()
-        info["viewer_url"] = web_server.viewer_url
-        return info
+        async with _track("godot_connect", {"pid": pid, "port": port}):
+            info = await session.connect(
+                project_path=project_path,
+                pid=pid,
+                port=port,
+                force_takeover=force_takeover,
+            )
+            await web_server.sync_stream_state()
+            info["viewer_url"] = web_server.viewer_url
+            web_server.broadcast_event(
+                {
+                    "method": "event.session_info",
+                    "params": {
+                        "connected": True,
+                        "headless": bool(info.get("headless", False)),
+                        "project_name": str(info.get("project_name", "")),
+                        "renderer": str(info.get("renderer", "")),
+                        "godot_version": str(info.get("godot_version", "")),
+                    },
+                }
+            )
+            return info
 
     @mcp.tool()
     async def godot_stop(force_kill: bool = False) -> dict[str, Any]:
         """Disconnect and stop the managed Godot instance (or detach from F5)."""
-        return await session.stop(force_kill=force_kill)
+        async with _track("godot_stop", {"force_kill": force_kill}):
+            res = await session.stop(force_kill=force_kill)
+            web_server.broadcast_event(
+                {
+                    "method": "event.session_info",
+                    "params": {"connected": False},
+                }
+            )
+            return res
 
     @mcp.tool()
     async def godot_open_viewer() -> dict[str, Any]:
         """Open the authenticated Live Web Viewer in a local browser window."""
-        return web_server.open_in_browser()
+        async with _track("godot_open_viewer"):
+            return web_server.open_in_browser()
 
     @mcp.tool()
     async def godot_set_view(
@@ -214,7 +297,8 @@ def create_mcp_server(
         config: dict[str, Any] = {k: v for k, v in raw_params.items() if v is not None}
         if reset:
             config["reset"] = True
-        return await session.rpc("view.set_config", config, timeout=5.0)
+        async with _track("godot_set_view", config):
+            return await session.rpc("view.set_config", config, timeout=5.0)
 
     @mcp.tool(structured_output=False)
     async def godot_look(
@@ -224,51 +308,56 @@ def create_mcp_server(
         view_override: dict[str, Any] | None = None,
     ) -> list[Any]:
         """Capture a single viewport JPEG frame (with optional temporary view override)."""
-        params: dict[str, Any] = {
-            "jpeg_quality": max(0.3, min(0.95, float(jpeg_quality))),
-        }
-        override: dict[str, Any] = {}
-        if isinstance(view_override, dict):
-            override.update(view_override)
-        if width is not None and height is not None:
-            override["width"] = int(width)
-            override["height"] = int(height)
-        if override:
-            params["view_override"] = override
+        async with _track(
+            "godot_look",
+            {"width": width, "height": height, "jpeg_quality": jpeg_quality},
+        ):
+            params: dict[str, Any] = {
+                "jpeg_quality": max(0.3, min(0.95, float(jpeg_quality))),
+            }
+            override: dict[str, Any] = {}
+            if isinstance(view_override, dict):
+                override.update(view_override)
+            if width is not None and height is not None:
+                override["width"] = int(width)
+                override["height"] = int(height)
+            if override:
+                params["view_override"] = override
 
-        result = await session.rpc("view.capture_once", params, timeout=10.0)
-        jpeg_b64 = result.get("jpeg_base64")
-        if not isinstance(jpeg_b64, str) or not jpeg_b64:
-            raise RuntimeError("Godot returned an empty JPEG capture payload")
-        jpeg_bytes = base64.b64decode(jpeg_b64)
+            result = await session.rpc("view.capture_once", params, timeout=10.0)
+            jpeg_b64 = result.get("jpeg_base64")
+            if not isinstance(jpeg_b64, str) or not jpeg_b64:
+                raise RuntimeError("Godot returned an empty JPEG capture payload")
+            jpeg_bytes = base64.b64decode(jpeg_b64)
 
-        frame_meta = result.get("meta")
-        meta_dict = frame_meta if isinstance(frame_meta, dict) else {}
-        frame_buffer.push(
-            Gav1Frame(
-                frame_id=int(result.get("frame_id", 0)),
-                timestamp_ms=int(result.get("timestamp_ms", 0)),
-                physics_tick=int(result.get("physics_tick", 0)),
-                width=int(result.get("width", 0)),
-                height=int(result.get("height", 0)),
-                meta=meta_dict,
-                jpeg_bytes=jpeg_bytes,
+            frame_meta = result.get("meta")
+            meta_dict = frame_meta if isinstance(frame_meta, dict) else {}
+            frame_buffer.push(
+                Gav1Frame(
+                    frame_id=int(result.get("frame_id", 0)),
+                    timestamp_ms=int(result.get("timestamp_ms", 0)),
+                    physics_tick=int(result.get("physics_tick", 0)),
+                    width=int(result.get("width", 0)),
+                    height=int(result.get("height", 0)),
+                    meta=meta_dict,
+                    jpeg_bytes=jpeg_bytes,
+                )
             )
-        )
 
-        meta_payload = {k: v for k, v in result.items() if k != "jpeg_base64"}
-        meta_payload["viewer_url"] = web_server.viewer_url
-        meta_payload["paused"] = pause_gate.paused
+            meta_payload = {k: v for k, v in result.items() if k != "jpeg_base64"}
+            meta_payload["viewer_url"] = web_server.viewer_url
+            meta_payload["paused"] = pause_gate.paused
 
-        return [
-            Image(data=jpeg_bytes, format="jpeg").to_image_content(),
-            TextContent(type="text", text=json.dumps(meta_payload)),
-        ]
+            return [
+                Image(data=jpeg_bytes, format="jpeg").to_image_content(),
+                TextContent(type="text", text=json.dumps(meta_payload)),
+            ]
 
     @mcp.tool()
     async def godot_list_actions() -> dict[str, Any]:
         """List game input actions separately from built-in Godot ui_* actions."""
-        return await session.rpc("input.list_actions", {}, timeout=5.0)
+        async with _track("godot_list_actions"):
+            return await session.rpc("input.list_actions", {}, timeout=5.0)
 
     @mcp.tool()
     async def godot_input(
@@ -285,31 +374,36 @@ def create_mcp_server(
         wait: bool = True,
     ) -> dict[str, Any]:
         """Inject tick-accurate action, key, or 3-tier mouse input into Godot."""
-        blocked = pause_gate.check_mutating_allowed("godot_input")
-        if blocked is not None:
-            return blocked
+        async with _track(
+            "godot_input",
+            {"kind": kind, "action": action, "key": key, "mode": mode},
+        ) as tracker:
+            blocked = pause_gate.check_mutating_allowed("godot_input")
+            if blocked is not None:
+                tracker.status = "paused_by_user"
+                return blocked
 
-        raw_params: dict[str, Any] = {
-            "kind": kind,
-            "action": action,
-            "key": key,
-            "mode": mode,
-            "duration_ticks": duration_ticks,
-            "duration_ms": duration_ms,
-            "position": position,
-            "button": button,
-            "delta": delta,
-            "warp_mouse": warp_mouse,
-            "wait": bool(wait),
-        }
-        params: dict[str, Any] = {k: v for k, v in raw_params.items() if v is not None}
-        timeout = 10.0
-        if wait:
-            if duration_ms is not None and duration_ms > 0:
-                timeout = max(timeout, (float(duration_ms) / 1000.0) + 10.0)
-            if duration_ticks is not None and duration_ticks > 0:
-                timeout = max(timeout, (float(duration_ticks) / 30.0) + 10.0)
-        return await session.rpc("input.send", params, timeout=timeout)
+            raw_params: dict[str, Any] = {
+                "kind": kind,
+                "action": action,
+                "key": key,
+                "mode": mode,
+                "duration_ticks": duration_ticks,
+                "duration_ms": duration_ms,
+                "position": position,
+                "button": button,
+                "delta": delta,
+                "warp_mouse": warp_mouse,
+                "wait": bool(wait),
+            }
+            params: dict[str, Any] = {k: v for k, v in raw_params.items() if v is not None}
+            timeout = 10.0
+            if wait:
+                if duration_ms is not None and duration_ms > 0:
+                    timeout = max(timeout, (float(duration_ms) / 1000.0) + 10.0)
+                if duration_ticks is not None and duration_ticks > 0:
+                    timeout = max(timeout, (float(duration_ticks) / 30.0) + 10.0)
+            return await session.rpc("input.send", params, timeout=timeout)
 
     @mcp.tool(structured_output=False)
     async def godot_run_sequence(
@@ -319,69 +413,74 @@ def create_mcp_server(
         max_captures: int = 9,
     ) -> list[Any]:
         """Run an ordered input sequence with optional inline tick-aligned contact-sheet captures."""
-        blocked = pause_gate.check_mutating_allowed("godot_run_sequence")
-        if blocked is not None:
-            return [TextContent(type="text", text=json.dumps(blocked))]
+        async with _track(
+            "godot_run_sequence",
+            {"steps": len(steps), "capture_interval_ticks": capture_interval_ticks},
+        ) as tracker:
+            blocked = pause_gate.check_mutating_allowed("godot_run_sequence")
+            if blocked is not None:
+                tracker.status = "paused_by_user"
+                return [TextContent(type="text", text=json.dumps(blocked))]
 
-        clamped_max = max(0, min(9, int(max_captures)))
-        params: dict[str, Any] = {
-            "steps": steps,
-            "capture_interval_ticks": max(0, int(capture_interval_ticks)),
-            "capture_interval_ms": max(0, int(capture_interval_ms)),
-            "max_captures": clamped_max,
-        }
-        result = await session.rpc("input.run_sequence", params, timeout=30.0)
+            clamped_max = max(0, min(9, int(max_captures)))
+            params: dict[str, Any] = {
+                "steps": steps,
+                "capture_interval_ticks": max(0, int(capture_interval_ticks)),
+                "capture_interval_ms": max(0, int(capture_interval_ms)),
+                "max_captures": clamped_max,
+            }
+            result = await session.rpc("input.run_sequence", params, timeout=30.0)
 
-        raw_frames = result.get("frames")
-        frame_items = raw_frames if isinstance(raw_frames, list) else []
-        gav1_frames: list[Gav1Frame] = []
-        labels: list[str] = []
-        frame_meta_list: list[dict[str, Any]] = []
+            raw_frames = result.get("frames")
+            frame_items = raw_frames if isinstance(raw_frames, list) else []
+            gav1_frames: list[Gav1Frame] = []
+            labels: list[str] = []
+            frame_meta_list: list[dict[str, Any]] = []
 
-        for idx, item in enumerate(frame_items):
-            if not isinstance(item, dict):
-                continue
-            jpeg_b64 = item.get("jpeg_base64")
-            if not isinstance(jpeg_b64, str) or not jpeg_b64:
-                continue
-            jpeg_bytes = base64.b64decode(jpeg_b64)
-            physics_tick = int(item.get("physics_tick", 0))
-            label = str(item.get("label") or f"#{idx + 1} t={physics_tick}")
-            gav1_frames.append(
-                Gav1Frame(
-                    frame_id=int(item.get("frame_id", idx + 1)),
-                    timestamp_ms=int(item.get("timestamp_ms", 0)),
-                    physics_tick=physics_tick,
-                    width=int(item.get("width", 0)),
-                    height=int(item.get("height", 0)),
-                    meta={"label": label, "source": "sequence"},
-                    jpeg_bytes=jpeg_bytes,
+            for idx, item in enumerate(frame_items):
+                if not isinstance(item, dict):
+                    continue
+                jpeg_b64 = item.get("jpeg_base64")
+                if not isinstance(jpeg_b64, str) or not jpeg_b64:
+                    continue
+                jpeg_bytes = base64.b64decode(jpeg_b64)
+                physics_tick = int(item.get("physics_tick", 0))
+                label = str(item.get("label") or f"#{idx + 1} t={physics_tick}")
+                gav1_frames.append(
+                    Gav1Frame(
+                        frame_id=int(item.get("frame_id", idx + 1)),
+                        timestamp_ms=int(item.get("timestamp_ms", 0)),
+                        physics_tick=physics_tick,
+                        width=int(item.get("width", 0)),
+                        height=int(item.get("height", 0)),
+                        meta={"label": label, "source": "sequence"},
+                        jpeg_bytes=jpeg_bytes,
+                    )
                 )
-            )
-            labels.append(label)
-            frame_meta_list.append({k: v for k, v in item.items() if k != "jpeg_base64"})
+                labels.append(label)
+                frame_meta_list.append({k: v for k, v in item.items() if k != "jpeg_base64"})
 
-        summary: dict[str, Any] = {
-            "ok": bool(result.get("ok", True)),
-            "timeline": result.get("timeline", []),
-            "frames": frame_meta_list,
-            "frame_count": len(frame_meta_list),
-            "viewer_url": web_server.viewer_url,
-            "paused": pause_gate.paused,
-        }
-        if "cancelled" in result:
-            summary["cancelled"] = bool(result["cancelled"])
-        if "capture_errors" in result:
-            summary["capture_errors"] = result["capture_errors"]
+            summary: dict[str, Any] = {
+                "ok": bool(result.get("ok", True)),
+                "timeline": result.get("timeline", []),
+                "frames": frame_meta_list,
+                "frame_count": len(frame_meta_list),
+                "viewer_url": web_server.viewer_url,
+                "paused": pause_gate.paused,
+            }
+            if "cancelled" in result:
+                summary["cancelled"] = bool(result["cancelled"])
+            if "capture_errors" in result:
+                summary["capture_errors"] = result["capture_errors"]
 
-        if not gav1_frames:
-            return [TextContent(type="text", text=json.dumps(summary))]
+            if not gav1_frames:
+                return [TextContent(type="text", text=json.dumps(summary))]
 
-        sheet_bytes = await asyncio.to_thread(stitch_contact_sheet, gav1_frames, labels)
-        return [
-            Image(data=sheet_bytes, format="jpeg").to_image_content(),
-            TextContent(type="text", text=json.dumps(summary)),
-        ]
+            sheet_bytes = await asyncio.to_thread(stitch_contact_sheet, gav1_frames, labels)
+            return [
+                Image(data=sheet_bytes, format="jpeg").to_image_content(),
+                TextContent(type="text", text=json.dumps(summary)),
+            ]
 
     @mcp.tool(structured_output=False)
     async def godot_time_control(
@@ -391,50 +490,55 @@ def create_mcp_server(
         capture_after: bool | None = None,
     ) -> list[Any]:
         """Pause, resume, scale time, or deterministically step physics ticks."""
-        blocked = pause_gate.check_mutating_allowed("godot_time_control")
-        if blocked is not None:
-            return [TextContent(type="text", text=json.dumps(blocked))]
+        async with _track(
+            "godot_time_control",
+            {"command": command, "time_scale": time_scale, "ticks": ticks},
+        ) as tracker:
+            blocked = pause_gate.check_mutating_allowed("godot_time_control")
+            if blocked is not None:
+                tracker.status = "paused_by_user"
+                return [TextContent(type="text", text=json.dumps(blocked))]
 
-        raw_params: dict[str, Any] = {
-            "command": command,
-            "time_scale": time_scale,
-            "ticks": ticks,
-            "capture_after": capture_after,
-        }
-        params: dict[str, Any] = {k: v for k, v in raw_params.items() if v is not None}
-        timeout = 15.0
-        if ticks is not None and ticks > 0:
-            timeout = max(timeout, (float(ticks) / 30.0) + 10.0)
-        result = await session.rpc("time.control", params, timeout=timeout)
+            raw_params: dict[str, Any] = {
+                "command": command,
+                "time_scale": time_scale,
+                "ticks": ticks,
+                "capture_after": capture_after,
+            }
+            params: dict[str, Any] = {k: v for k, v in raw_params.items() if v is not None}
+            timeout = 15.0
+            if ticks is not None and ticks > 0:
+                timeout = max(timeout, (float(ticks) / 30.0) + 10.0)
+            result = await session.rpc("time.control", params, timeout=timeout)
 
-        raw_frame = result.get("frame")
-        if isinstance(raw_frame, dict):
-            jpeg_b64 = raw_frame.get("jpeg_base64")
-            if isinstance(jpeg_b64, str) and jpeg_b64:
-                jpeg_bytes = base64.b64decode(jpeg_b64)
-                frame_meta_raw = raw_frame.get("meta")
-                meta_dict = frame_meta_raw if isinstance(frame_meta_raw, dict) else {}
-                frame_buffer.push(
-                    Gav1Frame(
-                        frame_id=int(raw_frame.get("frame_id", 0)),
-                        timestamp_ms=int(raw_frame.get("timestamp_ms", 0)),
-                        physics_tick=int(raw_frame.get("physics_tick", 0)),
-                        width=int(raw_frame.get("width", 0)),
-                        height=int(raw_frame.get("height", 0)),
-                        meta=meta_dict,
-                        jpeg_bytes=jpeg_bytes,
+            raw_frame = result.get("frame")
+            if isinstance(raw_frame, dict):
+                jpeg_b64 = raw_frame.get("jpeg_base64")
+                if isinstance(jpeg_b64, str) and jpeg_b64:
+                    jpeg_bytes = base64.b64decode(jpeg_b64)
+                    frame_meta_raw = raw_frame.get("meta")
+                    meta_dict = frame_meta_raw if isinstance(frame_meta_raw, dict) else {}
+                    frame_buffer.push(
+                        Gav1Frame(
+                            frame_id=int(raw_frame.get("frame_id", 0)),
+                            timestamp_ms=int(raw_frame.get("timestamp_ms", 0)),
+                            physics_tick=int(raw_frame.get("physics_tick", 0)),
+                            width=int(raw_frame.get("width", 0)),
+                            height=int(raw_frame.get("height", 0)),
+                            meta=meta_dict,
+                            jpeg_bytes=jpeg_bytes,
+                        )
                     )
-                )
-                frame_meta = {k: v for k, v in raw_frame.items() if k != "jpeg_base64"}
-                payload = {k: v for k, v in result.items() if k != "frame"}
-                payload["frame"] = frame_meta
-                payload["viewer_url"] = web_server.viewer_url
-                return [
-                    Image(data=jpeg_bytes, format="jpeg").to_image_content(),
-                    TextContent(type="text", text=json.dumps(payload)),
-                ]
+                    frame_meta = {k: v for k, v in raw_frame.items() if k != "jpeg_base64"}
+                    payload = {k: v for k, v in result.items() if k != "frame"}
+                    payload["frame"] = frame_meta
+                    payload["viewer_url"] = web_server.viewer_url
+                    return [
+                        Image(data=jpeg_bytes, format="jpeg").to_image_content(),
+                        TextContent(type="text", text=json.dumps(payload)),
+                    ]
 
-        return [TextContent(type="text", text=json.dumps(result))]
+            return [TextContent(type="text", text=json.dumps(result))]
 
     @mcp.tool()
     async def godot_scene_tree(
@@ -452,7 +556,8 @@ def create_mcp_server(
             "group_filter": group_filter,
             "max_nodes": int(max_nodes),
         }
-        return await session.rpc("telemetry.scene_tree", params, timeout=5.0)
+        async with _track("godot_scene_tree", {"root_path": root_path, "max_depth": max_depth}):
+            return await session.rpc("telemetry.scene_tree", params, timeout=5.0)
 
     @mcp.tool()
     async def godot_inspect_node(
@@ -463,7 +568,8 @@ def create_mcp_server(
         params: dict[str, Any] = {"node_path": node_path}
         if properties is not None:
             params["properties"] = properties
-        return await session.rpc("telemetry.inspect_node", params, timeout=5.0)
+        async with _track("godot_inspect_node", {"node_path": node_path}):
+            return await session.rpc("telemetry.inspect_node", params, timeout=5.0)
 
     @mcp.tool()
     async def godot_telemetry(
@@ -477,7 +583,12 @@ def create_mcp_server(
             "include_custom": bool(include_custom),
             "snapshot_at_physics_end": bool(snapshot_at_physics_end),
         }
-        return await session.rpc("telemetry.snapshot", params, timeout=5.0)
+        async with _track("godot_telemetry", params):
+            result = await session.rpc("telemetry.snapshot", params, timeout=5.0)
+            update_fn = getattr(web_server, "update_telemetry", None)
+            if callable(update_fn) and isinstance(result, dict):
+                update_fn(result)
+            return result
 
     @mcp.tool()
     async def godot_physics_query(
@@ -505,7 +616,8 @@ def create_mcp_server(
             params["target"] = target
         if radius is not None:
             params["radius"] = float(radius)
-        return await session.rpc("telemetry.physics_query", params, timeout=5.0)
+        async with _track("godot_physics_query", {"space": space, "query_type": query_type}):
+            return await session.rpc("telemetry.physics_query", params, timeout=5.0)
 
     @mcp.tool()
     async def godot_call_method(
@@ -514,16 +626,21 @@ def create_mcp_server(
         args: list[Any] | None = None,
     ) -> dict[str, Any]:
         """Invoke a method on a node (requires allow_call_method=true and unpaused agent)."""
-        blocked = pause_gate.check_mutating_allowed("godot_call_method")
-        if blocked is not None:
-            return blocked
+        async with _track(
+            "godot_call_method",
+            {"node_path": node_path, "method": method},
+        ) as tracker:
+            blocked = pause_gate.check_mutating_allowed("godot_call_method")
+            if blocked is not None:
+                tracker.status = "paused_by_user"
+                return blocked
 
-        params: dict[str, Any] = {
-            "node_path": node_path,
-            "method": method,
-            "args": list(args) if args is not None else [],
-        }
-        return await session.rpc("debug.call_method", params, timeout=5.0)
+            params: dict[str, Any] = {
+                "node_path": node_path,
+                "method": method,
+                "args": list(args) if args is not None else [],
+            }
+            return await session.rpc("debug.call_method", params, timeout=5.0)
 
     @mcp.tool()
     async def godot_logs(
@@ -532,31 +649,46 @@ def create_mcp_server(
         limit: int = 100,
     ) -> dict[str, Any]:
         """Fetch structured Godot 4.5+ Logger entries with 4.4 stdout/stderr fallback."""
-        normalized_since_id = max(0, int(since_id))
-        normalized_level = (level or "all").strip().lower()
-        if normalized_level not in ("all", "info", "warning", "error"):
-            raise ValueError(
-                f"Invalid log level {level!r} (expected 'all', 'info', 'warning', or 'error')"
-            )
-        clamped_limit = max(1, min(500, int(limit)))
+        async with _track("godot_logs", {"since_id": since_id, "level": level, "limit": limit}):
+            normalized_since_id = max(0, int(since_id))
+            normalized_level = (level or "all").strip().lower()
+            if normalized_level not in ("all", "info", "warning", "error"):
+                raise ValueError(
+                    f"Invalid log level {level!r} (expected 'all', 'info', 'warning', or 'error')"
+                )
+            clamped_limit = max(1, min(500, int(limit)))
 
-        if session.is_connected:
-            result = await session.rpc(
-                "logs.get",
-                {
-                    "since_id": normalized_since_id,
-                    "level": normalized_level,
-                    "limit": clamped_limit,
-                },
-                timeout=5.0,
-            )
-            if bool(result.get("engine_logger", False)):
+            if session.is_connected:
+                result = await session.rpc(
+                    "logs.get",
+                    {
+                        "since_id": normalized_since_id,
+                        "level": normalized_level,
+                        "limit": clamped_limit,
+                    },
+                    timeout=5.0,
+                )
+                if bool(result.get("engine_logger", False)):
+                    return {
+                        "engine_logger": True,
+                        "last_id": int(result.get("last_id", normalized_since_id)),
+                        "entries": list(result.get("entries", [])),
+                        "source": "engine_logger",
+                    }
+                proc_raw = session.get_process_logs(since_id=normalized_since_id)
+                proc_last_id, proc_entries = _format_process_logs(
+                    proc_raw,
+                    since_id=normalized_since_id,
+                    level=normalized_level,
+                    limit=clamped_limit,
+                )
                 return {
-                    "engine_logger": True,
-                    "last_id": int(result.get("last_id", normalized_since_id)),
-                    "entries": list(result.get("entries", [])),
-                    "source": "engine_logger",
+                    "engine_logger": False,
+                    "last_id": max(int(result.get("last_id", 0)), proc_last_id),
+                    "entries": proc_entries,
+                    "source": "process_logs",
                 }
+
             proc_raw = session.get_process_logs(since_id=normalized_since_id)
             proc_last_id, proc_entries = _format_process_logs(
                 proc_raw,
@@ -566,24 +698,10 @@ def create_mcp_server(
             )
             return {
                 "engine_logger": False,
-                "last_id": max(int(result.get("last_id", 0)), proc_last_id),
+                "last_id": proc_last_id,
                 "entries": proc_entries,
                 "source": "process_logs",
             }
-
-        proc_raw = session.get_process_logs(since_id=normalized_since_id)
-        proc_last_id, proc_entries = _format_process_logs(
-            proc_raw,
-            since_id=normalized_since_id,
-            level=normalized_level,
-            limit=clamped_limit,
-        )
-        return {
-            "engine_logger": False,
-            "last_id": proc_last_id,
-            "entries": proc_entries,
-            "source": "process_logs",
-        }
 
     @mcp.tool(structured_output=False)
     async def godot_capture_burst(
@@ -593,55 +711,59 @@ def create_mcp_server(
         jpeg_quality: float = 0.75,
     ) -> list[Any]:
         """Capture 2..9 frames spaced by interval_ms and return a labeled contact-sheet."""
-        clamped_count = max(2, min(9, int(count)))
-        clamped_interval_ms = max(0, min(5000, int(interval_ms)))
-        clamped_quality = max(0.3, min(0.95, float(jpeg_quality)))
-        override = dict(view_override) if isinstance(view_override, dict) and view_override else None
+        async with _track(
+            "godot_capture_burst",
+            {"count": count, "interval_ms": interval_ms},
+        ):
+            clamped_count = max(2, min(9, int(count)))
+            clamped_interval_ms = max(0, min(5000, int(interval_ms)))
+            clamped_quality = max(0.3, min(0.95, float(jpeg_quality)))
+            override = dict(view_override) if isinstance(view_override, dict) and view_override else None
 
-        gav1_frames: list[Gav1Frame] = []
-        frame_meta_list: list[dict[str, Any]] = []
+            gav1_frames: list[Gav1Frame] = []
+            frame_meta_list: list[dict[str, Any]] = []
 
-        for idx in range(clamped_count):
-            if idx > 0 and clamped_interval_ms > 0:
-                await asyncio.sleep(clamped_interval_ms / 1000.0)
-            params: dict[str, Any] = {"jpeg_quality": clamped_quality}
-            if override is not None:
-                params["view_override"] = override
-            result = await session.rpc("view.capture_once", params, timeout=10.0)
-            jpeg_b64 = result.get("jpeg_base64")
-            if not isinstance(jpeg_b64, str) or not jpeg_b64:
-                raise RuntimeError(f"Godot returned an empty JPEG payload on burst frame {idx + 1}")
-            jpeg_bytes = base64.b64decode(jpeg_b64)
-            frame_meta = result.get("meta")
-            meta_dict = frame_meta if isinstance(frame_meta, dict) else {}
-            gav1_frames.append(
-                Gav1Frame(
-                    frame_id=int(result.get("frame_id", idx + 1)),
-                    timestamp_ms=int(result.get("timestamp_ms", 0)),
-                    physics_tick=int(result.get("physics_tick", 0)),
-                    width=int(result.get("width", 0)),
-                    height=int(result.get("height", 0)),
-                    meta=meta_dict,
-                    jpeg_bytes=jpeg_bytes,
+            for idx in range(clamped_count):
+                if idx > 0 and clamped_interval_ms > 0:
+                    await asyncio.sleep(clamped_interval_ms / 1000.0)
+                params: dict[str, Any] = {"jpeg_quality": clamped_quality}
+                if override is not None:
+                    params["view_override"] = override
+                result = await session.rpc("view.capture_once", params, timeout=10.0)
+                jpeg_b64 = result.get("jpeg_base64")
+                if not isinstance(jpeg_b64, str) or not jpeg_b64:
+                    raise RuntimeError(f"Godot returned an empty JPEG payload on burst frame {idx + 1}")
+                jpeg_bytes = base64.b64decode(jpeg_b64)
+                frame_meta = result.get("meta")
+                meta_dict = frame_meta if isinstance(frame_meta, dict) else {}
+                gav1_frames.append(
+                    Gav1Frame(
+                        frame_id=int(result.get("frame_id", idx + 1)),
+                        timestamp_ms=int(result.get("timestamp_ms", 0)),
+                        physics_tick=int(result.get("physics_tick", 0)),
+                        width=int(result.get("width", 0)),
+                        height=int(result.get("height", 0)),
+                        meta=meta_dict,
+                        jpeg_bytes=jpeg_bytes,
+                    )
                 )
-            )
-            frame_meta_list.append({k: v for k, v in result.items() if k != "jpeg_base64"})
+                frame_meta_list.append({k: v for k, v in result.items() if k != "jpeg_base64"})
 
-        cols, rows = _burst_grid_dimensions(len(gav1_frames))
-        sheet_bytes = await asyncio.to_thread(stitch_contact_sheet, gav1_frames)
-        metadata: dict[str, Any] = {
-            "frame_count": len(frame_meta_list),
-            "interval_ms": clamped_interval_ms,
-            "cols": cols,
-            "rows": rows,
-            "grid": f"{cols}x{rows}",
-            "frames": frame_meta_list,
-            "viewer_url": web_server.viewer_url,
-            "paused": pause_gate.paused,
-        }
-        return [
-            Image(data=sheet_bytes, format="jpeg").to_image_content(),
-            TextContent(type="text", text=json.dumps(metadata)),
-        ]
+            cols, rows = _burst_grid_dimensions(len(gav1_frames))
+            sheet_bytes = await asyncio.to_thread(stitch_contact_sheet, gav1_frames)
+            metadata: dict[str, Any] = {
+                "frame_count": len(frame_meta_list),
+                "interval_ms": clamped_interval_ms,
+                "cols": cols,
+                "rows": rows,
+                "grid": f"{cols}x{rows}",
+                "frames": frame_meta_list,
+                "viewer_url": web_server.viewer_url,
+                "paused": pause_gate.paused,
+            }
+            return [
+                Image(data=sheet_bytes, format="jpeg").to_image_content(),
+                TextContent(type="text", text=json.dumps(metadata)),
+            ]
 
     return mcp

@@ -1,52 +1,301 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Godot LiveMCP Viewer</title>
-    <style>
-      html, body {
-        margin: 0;
-        padding: 0;
-        width: 100%;
-        height: 100%;
-        background: #14161b;
-        color: #e6e8ee;
-        font-family: system-ui, -apple-system, sans-serif;
-        display: flex;
-        flex-direction: column;
-      }
-      header {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        padding: 8px 12px;
-        background: #1c1f26;
-        border-bottom: 1px solid #2c313c;
-        font-size: 13px;
-      }
-      main {
-        flex: 1;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        overflow: hidden;
-      }
-      canvas {
-        max-width: 100%;
-        max-height: 100%;
-        background: #0d0f13;
-      }
-    </style>
+    <link rel="stylesheet" href="./tokens.css" />
+    <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
-    <header>
-      <strong>Godot LiveMCP</strong>
-      <span id="status">Connecting...</span>
+    <a class="skip-link" href="#stage-main">Skip to live viewport</a>
+
+    <header class="studio-header">
+      <div class="header-identity">
+        <div class="brand-lockup">
+          <svg class="icon icon-md brand-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <rect x="3" y="4" width="18" height="14" rx="2"></rect>
+            <path d="M8 21h8"></path>
+            <path d="M12 18v3"></path>
+            <circle cx="12" cy="11" r="2.5"></circle>
+          </svg>
+          <span class="brand-name">Godot LiveMCP</span>
+        </div>
+
+        <div id="status-badge" class="status-badge" role="status" aria-live="polite" data-state="connecting">
+          <svg id="status-icon" class="icon icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <circle cx="8" cy="8" r="5"></circle>
+          </svg>
+          <span id="status-label">CONNECTING</span>
+        </div>
+
+        <div id="view-readout" class="view-readout mono-num" aria-label="Active stream format">
+          <span id="readout-resolution">Standby</span>
+          <span class="readout-sep" aria-hidden="true">/</span>
+          <span id="readout-mode">Main</span>
+          <span class="readout-sep" aria-hidden="true">/</span>
+          <span id="readout-fps">0.0 FPS</span>
+        </div>
+      </div>
+
+      <div class="header-actions">
+        <button type="button" id="btn-pause" class="btn btn-danger" aria-pressed="false">
+          <svg class="icon icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <rect x="3.5" y="3" width="3" height="10" rx="0.8"></rect>
+            <rect x="9.5" y="3" width="3" height="10" rx="0.8"></rect>
+          </svg>
+          <span id="pause-label">Pause Agent</span>
+        </button>
+
+        <button type="button" id="btn-snapshot" class="btn btn-secondary">
+          <svg class="icon icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <path d="M2.5 5.5h2l1-1.5h5l1 1.5h2a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1z"></path>
+            <circle cx="8" cy="9.5" r="2.2"></circle>
+          </svg>
+          <span>Save Snapshot</span>
+        </button>
+
+        <button type="button" id="btn-record" class="btn btn-secondary" aria-pressed="false">
+          <svg class="icon icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <circle cx="8" cy="8" r="5"></circle>
+            <circle cx="8" cy="8" r="2" fill="currentColor"></circle>
+          </svg>
+          <span id="record-label">Record Clip</span>
+          <span id="record-timer" class="mono-num record-timer" hidden>00:00.0</span>
+        </button>
+
+        <button type="button" id="btn-inspector" class="btn btn-secondary" aria-expanded="true" aria-controls="inspector-drawer">
+          <svg class="icon icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <rect x="2" y="2.5" width="12" height="11" rx="1.5"></rect>
+            <path d="M10 2.5v11"></path>
+          </svg>
+          <span>Inspector</span>
+        </button>
+      </div>
     </header>
-    <main>
-      <canvas id="viewport" width="1280" height="720"></canvas>
-    </main>
-    <script src="/app.js"></script>
+
+    <div id="workspace-shell" class="workspace-shell">
+      <main id="stage-main" class="stage-column">
+        <section class="viewport-stage" aria-label="Live game viewport">
+          <canvas
+            id="viewport-canvas"
+            class="viewport-canvas"
+            width="1280"
+            height="720"
+            data-has-frame="false"
+            aria-label="Live Godot viewport stream"
+          ></canvas>
+
+          <div id="stage-empty" class="stage-empty">
+            <svg class="icon icon-lg stage-reticle" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="M6 11V6h5"></path>
+              <path d="M21 6h5v5"></path>
+              <path d="M26 21v5h-5"></path>
+              <path d="M11 26H6v-5"></path>
+              <circle cx="16" cy="16" r="4"></circle>
+            </svg>
+            <h1 id="stage-heading" class="stage-display-title">Awaiting live stream</h1>
+            <p id="stage-subtitle" class="stage-empty-copy">
+              Connect a windowed Godot session to monitor live frames, inspect telemetry, and take control.
+            </p>
+            <div id="stage-notice" class="notice-card" role="alert" data-state="error" hidden>
+              <svg class="icon icon-sm notice-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                <circle cx="8" cy="8" r="6"></circle>
+                <path d="M8 5v3.5"></path>
+                <circle cx="8" cy="11.2" r="0.6" fill="currentColor"></circle>
+              </svg>
+              <span id="stage-notice-text"></span>
+            </div>
+          </div>
+
+          <div id="peek-indicator" class="stage-pill stage-pill-top" hidden>
+            <svg class="icon icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="M1.5 8s2.5-4 6.5-4 6.5 4 6.5 4-2.5 4-6.5 4-6.5-4-6.5-4z"></path>
+              <circle cx="8" cy="8" r="1.8"></circle>
+            </svg>
+            <span>Camera Peek Active: Agent vision unaffected</span>
+          </div>
+
+          <div id="active-inputs-hud" class="stage-pill stage-pill-bottom" aria-live="polite" hidden>
+            <span class="hud-label">Active Inputs</span>
+            <div id="active-inputs-keys" class="keycap-row"></div>
+          </div>
+
+          <div id="viewer-toast" class="viewer-toast" role="status" aria-live="polite" hidden>
+            <svg class="icon icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <circle cx="8" cy="8" r="6"></circle>
+              <path d="M5.5 8.2L7.3 10l3.4-3.8"></path>
+            </svg>
+            <span id="viewer-toast-text"></span>
+          </div>
+        </section>
+
+        <section class="peek-bar" aria-label="Quick Camera Peek controls">
+          <div class="peek-row">
+            <div class="control-group">
+              <span class="group-label" id="lbl-view-source">Source</span>
+              <div class="segmented" role="radiogroup" aria-labelledby="lbl-view-source" data-roving-group="view-source">
+                <button type="button" class="seg-btn" role="radio" aria-checked="true" tabindex="0" data-view-source="main">Main</button>
+                <button type="button" class="seg-btn" role="radio" aria-checked="false" tabindex="-1" data-view-source="detached_3d">Detached 3D</button>
+                <button type="button" class="seg-btn" role="radio" aria-checked="false" tabindex="-1" data-view-source="detached_2d">Detached 2D</button>
+              </div>
+            </div>
+
+            <div class="control-group">
+              <span class="group-label" id="lbl-aspect">Aspect</span>
+              <div class="segmented" role="radiogroup" aria-labelledby="lbl-aspect" data-roving-group="aspect">
+                <button type="button" class="seg-btn" role="radio" aria-checked="true" tabindex="0" data-aspect="landscape_md">16:9</button>
+                <button type="button" class="seg-btn" role="radio" aria-checked="false" tabindex="-1" data-aspect="portrait_md">9:16</button>
+                <button type="button" class="seg-btn" role="radio" aria-checked="false" tabindex="-1" data-aspect="square">1:1</button>
+              </div>
+            </div>
+
+            <button type="button" id="btn-return-agent" class="btn btn-primary" hidden>
+              <svg class="icon icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                <path d="M4.5 6.5L2 9l2.5 2.5"></path>
+                <path d="M2.5 9h7a3.5 3.5 0 1 0 0-7h-2"></path>
+              </svg>
+              <span>Return to Agent View</span>
+            </button>
+          </div>
+
+          <div id="orbit-presets-row" class="peek-row peek-row-orbit" hidden>
+            <div class="control-group">
+              <span class="group-label" id="lbl-orbit">Orbit</span>
+              <div class="segmented" role="radiogroup" aria-labelledby="lbl-orbit" data-roving-group="orbit">
+                <button type="button" class="seg-btn" role="radio" aria-checked="false" tabindex="0" data-orbit-preset="front">Front</button>
+                <button type="button" class="seg-btn" role="radio" aria-checked="false" tabindex="-1" data-orbit-preset="side_right">Side R</button>
+                <button type="button" class="seg-btn" role="radio" aria-checked="false" tabindex="-1" data-orbit-preset="side_left">Side L</button>
+                <button type="button" class="seg-btn" role="radio" aria-checked="false" tabindex="-1" data-orbit-preset="back">Back</button>
+                <button type="button" class="seg-btn" role="radio" aria-checked="false" tabindex="-1" data-orbit-preset="top">Top</button>
+                <button type="button" class="seg-btn" role="radio" aria-checked="true" tabindex="-1" data-orbit-preset="three_quarter">3/4</button>
+              </div>
+            </div>
+            <span id="canvas-drag-hint" class="peek-hint">Drag viewport to orbit, scroll to zoom</span>
+          </div>
+        </section>
+      </main>
+
+      <aside id="inspector-drawer" class="inspector-drawer" aria-label="Runtime inspector">
+        <div class="inspector-tabs" role="tablist" aria-label="Inspector views" data-roving-group="inspector-tabs">
+          <button type="button" id="tab-activity" class="tab-btn" role="tab" aria-selected="true" aria-controls="panel-activity" tabindex="0">
+            <span>Activity</span>
+            <span id="count-activity" class="tab-count mono-num">0</span>
+          </button>
+          <button type="button" id="tab-telemetry" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-telemetry" tabindex="-1">
+            <span>Telemetry</span>
+          </button>
+          <button type="button" id="tab-logs" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-logs" tabindex="-1">
+            <span>Logs</span>
+            <span id="count-logs" class="tab-count mono-num">0</span>
+          </button>
+        </div>
+
+        <section id="panel-activity" class="inspector-panel" role="tabpanel" aria-labelledby="tab-activity">
+          <div class="panel-header">
+            <h2 class="panel-title">Agent Activity</h2>
+            <span class="panel-meta">Recent MCP calls</span>
+          </div>
+          <div id="activity-empty" class="panel-empty">No MCP tool calls recorded yet.</div>
+          <ul id="activity-list" class="feed-list" aria-label="MCP activity feed"></ul>
+        </section>
+
+        <section id="panel-telemetry" class="inspector-panel" role="tabpanel" aria-labelledby="tab-telemetry" hidden>
+          <div class="panel-header">
+            <h2 class="panel-title">Runtime Telemetry</h2>
+            <span id="telemetry-tick-badge" class="panel-meta mono-num">Tick 0</span>
+          </div>
+          <dl id="telemetry-metrics" class="metric-grid">
+            <div class="metric-card">
+              <dt class="metric-label">Engine FPS</dt>
+              <dd id="metric-fps" class="metric-value mono-num">0.0</dd>
+            </div>
+            <div class="metric-card">
+              <dt class="metric-label">Frame</dt>
+              <dd id="metric-frame-ms" class="metric-value mono-num">0.0 ms</dd>
+            </div>
+            <div class="metric-card">
+              <dt class="metric-label">Physics</dt>
+              <dd id="metric-physics-ms" class="metric-value mono-num">0.0 ms</dd>
+            </div>
+            <div class="metric-card">
+              <dt class="metric-label">Draw Calls</dt>
+              <dd id="metric-draw-calls" class="metric-value mono-num">0</dd>
+            </div>
+            <div class="metric-card">
+              <dt class="metric-label">Static Mem</dt>
+              <dd id="metric-memory" class="metric-value mono-num">0.0 MB</dd>
+            </div>
+            <div class="metric-card">
+              <dt class="metric-label">Physics Objs</dt>
+              <dd id="metric-objects" class="metric-value mono-num">0</dd>
+            </div>
+          </dl>
+
+          <div class="sub-section">
+            <h3 class="sub-title">Agent Telemetry Providers</h3>
+            <div id="custom-telemetry-empty" class="panel-empty">Waiting for agent_telemetry providers.</div>
+            <div id="custom-telemetry-list" class="provider-list"></div>
+          </div>
+
+          <div class="sub-section">
+            <h3 class="sub-title">Stream Frame Meta</h3>
+            <dl id="frame-meta-list" class="kv-list"></dl>
+          </div>
+        </section>
+
+        <section id="panel-logs" class="inspector-panel" role="tabpanel" aria-labelledby="tab-logs" hidden>
+          <div class="panel-header">
+            <h2 class="panel-title">Engine Logs</h2>
+            <div class="log-controls">
+              <div class="listbox-wrap">
+                <button
+                  type="button"
+                  id="log-level-trigger"
+                  class="btn btn-secondary listbox-trigger"
+                  aria-haspopup="listbox"
+                  aria-expanded="false"
+                  aria-controls="log-level-listbox"
+                >
+                  <span id="log-level-label">All levels</span>
+                  <svg class="icon icon-sm listbox-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                    <path d="M4.5 6.5L8 10l3.5-3.5"></path>
+                  </svg>
+                </button>
+                <ul id="log-level-listbox" class="listbox-menu" role="listbox" aria-label="Filter logs by level" hidden>
+                  <li role="option" id="log-opt-all" class="listbox-option" data-level="all" aria-selected="true" tabindex="-1">All levels</li>
+                  <li role="option" id="log-opt-error" class="listbox-option" data-level="error" aria-selected="false" tabindex="-1">Error</li>
+                  <li role="option" id="log-opt-warning" class="listbox-option" data-level="warning" aria-selected="false" tabindex="-1">Warning</li>
+                  <li role="option" id="log-opt-info" class="listbox-option" data-level="info" aria-selected="false" tabindex="-1">Info</li>
+                </ul>
+              </div>
+
+              <button type="button" id="btn-copy-logs" class="btn btn-secondary">
+                <svg class="icon icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                  <rect x="5" y="5" width="8.5" height="8.5" rx="1.2"></rect>
+                  <path d="M3.5 11H3a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1h7a1 1 0 0 1 1 1v0.5"></path>
+                </svg>
+                <span>Copy Logs</span>
+              </button>
+            </div>
+          </div>
+          <div id="logs-empty" class="panel-empty">No matching log entries.</div>
+          <ul id="log-list" class="log-list" aria-label="Godot log stream"></ul>
+        </section>
+      </aside>
+    </div>
+
+    <footer class="studio-footer">
+      <div class="footer-meta">
+        <span id="footer-session">Session: waiting</span>
+        <span id="footer-renderer" class="mono-num">Renderer: standby</span>
+      </div>
+      <div class="footer-stats mono-num">
+        <span id="footer-tick">Tick 0</span>
+        <span id="footer-frames">Frames 0</span>
+      </div>
+    </footer>
+
+    <script src="./app.js"></script>
   </body>
 </html>
