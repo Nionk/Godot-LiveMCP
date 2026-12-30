@@ -6,6 +6,7 @@ const ViewRig := preload("res://addons/godot_livemcp/runtime/view_rig.gd")
 const InputDriver := preload("res://addons/godot_livemcp/runtime/input_driver.gd")
 const TimeController := preload("res://addons/godot_livemcp/runtime/time_controller.gd")
 const Telemetry := preload("res://addons/godot_livemcp/runtime/telemetry.gd")
+const LogCapture := preload("res://addons/godot_livemcp/runtime/log_capture.gd")
 
 const DEFAULT_PORT: int = 18765
 
@@ -15,6 +16,7 @@ var _view_rig: ViewRig = null
 var _input_driver: InputDriver = null
 var _time_controller: TimeController = null
 var _telemetry: Telemetry = null
+var _log_capture: LogCapture = null
 var _telemetry_providers: Dictionary = {}
 var _virtual_mouse_position: Vector2 = Vector2.ZERO
 var _active: bool = false
@@ -53,6 +55,7 @@ func _ready() -> void:
 	_ws_server.register_handler("telemetry.snapshot", _handle_telemetry_snapshot)
 	_ws_server.register_handler("telemetry.physics_query", _handle_telemetry_physics_query)
 	_ws_server.register_handler("debug.call_method", _handle_debug_call_method)
+	_ws_server.register_handler("logs.get", _handle_logs_get)
 
 	_view_rig = ViewRig.new(self, _ws_server)
 	_input_driver = InputDriver.new(self, _capture_for_subsystem)
@@ -90,6 +93,8 @@ func _ready() -> void:
 		_discovery = null
 		return
 
+	_log_capture = LogCapture.new()
+	_log_capture.start()
 	_active = true
 
 
@@ -98,6 +103,8 @@ func _process(_delta: float) -> void:
 		_ws_server.poll()
 	if _view_rig != null:
 		_view_rig.poll()
+	if _log_capture != null and _ws_server != null and _ws_server.has_active_client() and _ws_server.can_send_frame():
+		_flush_pending_logs()
 	_flush_manifest_if_dirty()
 
 
@@ -192,7 +199,7 @@ func _build_auth_metadata() -> Dictionary:
 		"project_name": str(ProjectSettings.get_setting("application/config/name", "")),
 		"capabilities": {
 			"protocol_version": WsServer.PROTOCOL_VERSION,
-			"engine_logger": ClassDB.class_exists("Logger") and OS.has_method("add_logger"),
+			"engine_logger": _log_capture.is_engine_logger_active() if _log_capture != null else LogCapture.is_supported(),
 			"async_readback": RenderingServer.get_rendering_device() != null,
 			"allow_call_method": bool(ProjectSettings.get_setting("godot_livemcp/security/allow_call_method", false)),
 			"allow_warp_mouse": bool(ProjectSettings.get_setting("godot_livemcp/security/allow_warp_mouse", false)),
@@ -408,6 +415,35 @@ func _handle_debug_call_method(req_id: Variant, params: Dictionary) -> void:
 	_send_telemetry_sync_reply(req_id, _telemetry.call_method(params))
 
 
+func _handle_logs_get(req_id: Variant, params: Dictionary) -> void:
+	if _ws_server == null:
+		return
+	if _log_capture == null:
+		_ws_server.send_result(req_id, {
+			"engine_logger": false,
+			"last_id": 0,
+			"entries": [],
+		})
+		return
+	var outcome: Dictionary = _log_capture.get_logs(params)
+	if bool(outcome.get("ok", false)):
+		_ws_server.send_result(req_id, outcome["result"])
+		return
+	var err_obj: Dictionary = outcome.get("error", {}) as Dictionary
+	_ws_server.send_error(
+		req_id,
+		int(err_obj.get("code", WsServer.ERR_INVALID_PARAMS)),
+		str(err_obj.get("message", "INVALID_PARAMS")),
+		err_obj.get("data", null)
+	)
+
+
+func _flush_pending_logs() -> void:
+	var entries: Array[Dictionary] = _log_capture.drain_pending_notifications(16)
+	for entry: Dictionary in entries:
+		_ws_server.send_notification("event.log", entry)
+
+
 func _send_telemetry_sync_reply(req_id: Variant, outcome: Dictionary) -> void:
 	if _ws_server == null:
 		return
@@ -481,6 +517,9 @@ func _cleanup() -> void:
 		return
 	_cleaned_up = true
 	_active = false
+	if _log_capture != null:
+		_log_capture.shutdown()
+		_log_capture = null
 	if _input_driver != null:
 		_input_driver.cancel_all(true)
 		_input_driver = null

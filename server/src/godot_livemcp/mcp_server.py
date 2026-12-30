@@ -19,6 +19,56 @@ from godot_livemcp.protocol import Gav1Frame
 from godot_livemcp.web_server import ViewerWebServer
 
 
+def _burst_grid_dimensions(count: int) -> tuple[int, int]:
+    if count <= 1:
+        return 1, 1
+    if count == 2:
+        return 2, 1
+    if count <= 4:
+        return 2, 2
+    if count <= 6:
+        return 3, 2
+    return 3, 3
+
+
+def _format_process_logs(
+    raw_entries: list[dict[str, Any]],
+    since_id: int,
+    level: str,
+    limit: int,
+) -> tuple[int, list[dict[str, Any]]]:
+    filtered = [
+        entry
+        for entry in raw_entries
+        if level == "all" or str(entry.get("level", "")).lower() == level
+    ]
+    last_id = max((int(entry.get("id", 0)) for entry in raw_entries), default=since_id)
+    if len(filtered) > limit:
+        if since_id > 0:
+            selected = filtered[:limit]
+            last_id = int(selected[-1]["id"])
+        else:
+            selected = filtered[-limit:]
+    else:
+        selected = filtered
+
+    formatted: list[dict[str, Any]] = [
+        {
+            "id": int(entry.get("id", 0)),
+            "timestamp_ms": int(entry.get("timestamp_ms", 0)),
+            "level": str(entry.get("level", "info")),
+            "message": str(entry.get("message", "")),
+            "function": "",
+            "file": "",
+            "line": 0,
+            "backtrace": "",
+            "stream": str(entry.get("stream", "process")),
+        }
+        for entry in selected
+    ]
+    return last_id, formatted
+
+
 def _serialize_session(manifest: SessionManifest) -> dict[str, Any]:
     # Never expose the Godot session auth token over MCP tool outputs.
     return {
@@ -474,5 +524,124 @@ def create_mcp_server(
             "args": list(args) if args is not None else [],
         }
         return await session.rpc("debug.call_method", params, timeout=5.0)
+
+    @mcp.tool()
+    async def godot_logs(
+        since_id: int = 0,
+        level: str = "all",
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        """Fetch structured Godot 4.5+ Logger entries with 4.4 stdout/stderr fallback."""
+        normalized_since_id = max(0, int(since_id))
+        normalized_level = (level or "all").strip().lower()
+        if normalized_level not in ("all", "info", "warning", "error"):
+            raise ValueError(
+                f"Invalid log level {level!r} (expected 'all', 'info', 'warning', or 'error')"
+            )
+        clamped_limit = max(1, min(500, int(limit)))
+
+        if session.is_connected:
+            result = await session.rpc(
+                "logs.get",
+                {
+                    "since_id": normalized_since_id,
+                    "level": normalized_level,
+                    "limit": clamped_limit,
+                },
+                timeout=5.0,
+            )
+            if bool(result.get("engine_logger", False)):
+                return {
+                    "engine_logger": True,
+                    "last_id": int(result.get("last_id", normalized_since_id)),
+                    "entries": list(result.get("entries", [])),
+                    "source": "engine_logger",
+                }
+            proc_raw = session.get_process_logs(since_id=normalized_since_id)
+            proc_last_id, proc_entries = _format_process_logs(
+                proc_raw,
+                since_id=normalized_since_id,
+                level=normalized_level,
+                limit=clamped_limit,
+            )
+            return {
+                "engine_logger": False,
+                "last_id": max(int(result.get("last_id", 0)), proc_last_id),
+                "entries": proc_entries,
+                "source": "process_logs",
+            }
+
+        proc_raw = session.get_process_logs(since_id=normalized_since_id)
+        proc_last_id, proc_entries = _format_process_logs(
+            proc_raw,
+            since_id=normalized_since_id,
+            level=normalized_level,
+            limit=clamped_limit,
+        )
+        return {
+            "engine_logger": False,
+            "last_id": proc_last_id,
+            "entries": proc_entries,
+            "source": "process_logs",
+        }
+
+    @mcp.tool(structured_output=False)
+    async def godot_capture_burst(
+        count: int = 4,
+        interval_ms: int = 150,
+        view_override: dict[str, Any] | None = None,
+        jpeg_quality: float = 0.75,
+    ) -> list[Any]:
+        """Capture 2..9 frames spaced by interval_ms and return a labeled contact-sheet."""
+        clamped_count = max(2, min(9, int(count)))
+        clamped_interval_ms = max(0, min(5000, int(interval_ms)))
+        clamped_quality = max(0.3, min(0.95, float(jpeg_quality)))
+        override = dict(view_override) if isinstance(view_override, dict) and view_override else None
+
+        gav1_frames: list[Gav1Frame] = []
+        frame_meta_list: list[dict[str, Any]] = []
+
+        for idx in range(clamped_count):
+            if idx > 0 and clamped_interval_ms > 0:
+                await asyncio.sleep(clamped_interval_ms / 1000.0)
+            params: dict[str, Any] = {"jpeg_quality": clamped_quality}
+            if override is not None:
+                params["view_override"] = override
+            result = await session.rpc("view.capture_once", params, timeout=10.0)
+            jpeg_b64 = result.get("jpeg_base64")
+            if not isinstance(jpeg_b64, str) or not jpeg_b64:
+                raise RuntimeError(f"Godot returned an empty JPEG payload on burst frame {idx + 1}")
+            jpeg_bytes = base64.b64decode(jpeg_b64)
+            frame_meta = result.get("meta")
+            meta_dict = frame_meta if isinstance(frame_meta, dict) else {}
+            gav1_frames.append(
+                Gav1Frame(
+                    frame_id=int(result.get("frame_id", idx + 1)),
+                    timestamp_ms=int(result.get("timestamp_ms", 0)),
+                    physics_tick=int(result.get("physics_tick", 0)),
+                    width=int(result.get("width", 0)),
+                    height=int(result.get("height", 0)),
+                    meta=meta_dict,
+                    jpeg_bytes=jpeg_bytes,
+                )
+            )
+            frame_meta_list.append({k: v for k, v in result.items() if k != "jpeg_base64"})
+
+        cols, rows = _burst_grid_dimensions(len(gav1_frames))
+        sheet_bytes = await asyncio.to_thread(stitch_contact_sheet, gav1_frames)
+        metadata: dict[str, Any] = {
+            "frame_count": len(frame_meta_list),
+            "interval_ms": clamped_interval_ms,
+            "cols": cols,
+            "rows": rows,
+            "grid": f"{cols}x{rows}",
+            "frames": frame_meta_list,
+            "viewer_url": web_server.viewer_url,
+            "paused": pause_gate.paused,
+        }
+        return [
+            Image(data=sheet_bytes, format="jpeg").to_image_content(),
+            TextContent(type="text", text=json.dumps(metadata)),
+        ]
 
     return mcp
