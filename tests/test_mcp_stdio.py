@@ -120,6 +120,16 @@ async def test_stdio_stdout_contains_only_jsonrpc(
         )
         init_resp = await _read_jsonrpc_response(proc, 1, raw_stdout_lines, timeout=20.0)
         assert "result" in init_resp
+        instructions = init_resp["result"].get("instructions")
+        assert isinstance(instructions, str) and len(instructions) >= 120
+        for required_token in (
+            "godot_launch",
+            "godot_connect",
+            "godot_open_viewer",
+            "godot_run_sequence",
+            "paused_by_user",
+        ):
+            assert required_token in instructions, f"Missing {required_token!r} in MCP instructions"
 
         await _send_jsonrpc(
             proc,
@@ -215,7 +225,7 @@ async def test_stdio_stdout_contains_only_jsonrpc(
             assert not is_pid_alive(launched_pid)
     finally:
         if proc.returncode is None:
-            proc.kill()
+            _kill_pid_tree(proc.pid)
             try:
                 await asyncio.wait_for(proc.wait(), timeout=5.0)
             except asyncio.TimeoutError:
@@ -223,4 +233,7 @@ async def test_stdio_stdout_contains_only_jsonrpc(
         if launched_pid is not None and is_pid_alive(launched_pid):
             _kill_pid_tree(launched_pid)
         if proc.stderr is not None:
-            _ = await proc.stderr.read()
+            try:
+                _ = await asyncio.wait_for(proc.stderr.read(), timeout=2.0)
+            except asyncio.TimeoutError:
+                pass

@@ -2,12 +2,16 @@
 
 Godot LiveMCP runs as a single-process Python companion (`godot-livemcp`) that speaks MCP over `stdio` (default) or `streamable-http` while hosting the embedded Live Web Viewer on `127.0.0.1:8765` (with automatic ephemeral port fallback).
 
+When an MCP client connects, the server automatically sends built-in `instructions` during the MCP `initialize` handshake so the AI assistant knows the standard workflow, contact-sheet tools, and Soft Pause (`paused_by_user`) rules immediately. For deeper playbooks and a drop-in Agent Skill, see [docs/agent-guide.md](agent-guide.md) and [docs/skills/godot-livemcp/SKILL.md](skills/godot-livemcp/SKILL.md).
+
 ## Prerequisites
 
 - **Godot 4.4+** with `addons/godot_livemcp/` installed and enabled under **Project > Project Settings > Plugins**.
 - **Python 3.12+** and [`uv`](https://docs.astral.sh/uv/) (`uvx` is bundled with `uv`).
 
-## Standard Configuration (`uvx godot-livemcp`)
+## Quickest Setup: Direct from GitHub via `uvx` (Works Today, No PyPI Required)
+
+Use `uvx --from git+https://github.com/Nionk/Godot-LiveMCP.git godot-livemcp` right now without cloning the repository or waiting for a PyPI release.
 
 ### Antigravity
 
@@ -18,7 +22,11 @@ Edit `~/.gemini/config/mcp_config.json` (Windows: `%USERPROFILE%\.gemini\config\
   "mcpServers": {
     "godot-livemcp": {
       "command": "uvx",
-      "args": ["godot-livemcp"]
+      "args": [
+        "--from",
+        "git+https://github.com/Nionk/Godot-LiveMCP.git",
+        "godot-livemcp"
+      ]
     }
   }
 }
@@ -29,7 +37,7 @@ Edit `~/.gemini/config/mcp_config.json` (Windows: `%USERPROFILE%\.gemini\config\
 Register via the Claude Code CLI:
 
 ```powershell
-claude mcp add godot-livemcp -- uvx godot-livemcp
+claude mcp add godot-livemcp -- uvx --from git+https://github.com/Nionk/Godot-LiveMCP.git godot-livemcp
 ```
 
 Or add to `.mcp.json` in your project root:
@@ -39,7 +47,11 @@ Or add to `.mcp.json` in your project root:
   "mcpServers": {
     "godot-livemcp": {
       "command": "uvx",
-      "args": ["godot-livemcp"]
+      "args": [
+        "--from",
+        "git+https://github.com/Nionk/Godot-LiveMCP.git",
+        "godot-livemcp"
+      ]
     }
   }
 }
@@ -54,7 +66,11 @@ Add to `~/.cursor/mcp.json` or `.cursor/mcp.json`:
   "mcpServers": {
     "godot-livemcp": {
       "command": "uvx",
-      "args": ["godot-livemcp"]
+      "args": [
+        "--from",
+        "git+https://github.com/Nionk/Godot-LiveMCP.git",
+        "godot-livemcp"
+      ]
     }
   }
 }
@@ -69,6 +85,25 @@ Add to `~/.codeium/windsurf/mcp_config.json`:
   "mcpServers": {
     "godot-livemcp": {
       "command": "uvx",
+      "args": [
+        "--from",
+        "git+https://github.com/Nionk/Godot-LiveMCP.git",
+        "godot-livemcp"
+      ]
+    }
+  }
+}
+```
+
+## PyPI Package Configuration (`uvx godot-livemcp`)
+
+Once published to PyPI (or installed into an internal index), the shorter form works in any client above (this is also the JSON copied by the **Copy MCP Config** button inside the Godot Editor **LiveMCP** dock):
+
+```json
+{
+  "mcpServers": {
+    "godot-livemcp": {
+      "command": "uvx",
       "args": ["godot-livemcp"]
     }
   }
@@ -77,7 +112,7 @@ Add to `~/.codeium/windsurf/mcp_config.json`:
 
 ## Local Repository Development Configuration
 
-When running directly from a local clone instead of PyPI/wheel via `uvx`, point your MCP client to `uv run --directory <repo_path> godot-livemcp`:
+When running directly from a local clone instead of GitHub or PyPI, point your MCP client to `uv run --directory <repo_path> godot-livemcp`:
 
 ```json
 {
@@ -98,7 +133,13 @@ When running directly from a local clone instead of PyPI/wheel via `uvx`, point 
 }
 ```
 
-Replace the repository path and `GODOT_BIN` path with your local locations. The **Copy MCP Config** button inside the Godot Editor **LiveMCP** dock copies the standard `uvx godot-livemcp` JSON snippet to your clipboard.
+Replace the repository path and `GODOT_BIN` path with your local locations.
+
+## Teaching Your Agent How to Use Godot LiveMCP
+
+1. **Automatic via MCP `initialize`:** Every MCP client automatically receives `MCP_SERVER_INSTRUCTIONS` on startup.
+2. **Drop-in Agent Skill (Antigravity / Claude Code):** Copy `docs/skills/godot-livemcp/SKILL.md` into your workspace's `.agents/skills/godot-livemcp/SKILL.md` (or your user skills folder).
+3. **Project rules (`CLAUDE.md`, `GEMINI.md`, `.cursorrules`):** Copy the short instruction snippet from [docs/agent-guide.md](agent-guide.md#drop-in-snippet-for-claudemd--geminimd--cursorrules).
 
 ## CLI Flags
 
@@ -117,7 +158,7 @@ godot-livemcp [options]
 Example using `streamable-http` with custom ports and a log file:
 
 ```powershell
-uvx godot-livemcp --transport streamable-http --mcp-port 8010 --viewer-port 8770 --log-file ./livemcp.log
+uvx --from git+https://github.com/Nionk/Godot-LiveMCP.git godot-livemcp --transport streamable-http --mcp-port 8010 --viewer-port 8770 --log-file ./livemcp.log
 ```
 
 ## Configuring `GODOT_BIN`

@@ -42,20 +42,26 @@ Godot 4.4+ Runtime Bridge Addon (`addons/godot_livemcp`)
 
 ### 2. Configure your MCP client
 
-Add `godot-livemcp` to your MCP client using `uvx`:
+Add `godot-livemcp` to your MCP client directly from GitHub via `uvx` (works immediately without PyPI):
 
 ```json
 {
   "mcpServers": {
     "godot-livemcp": {
       "command": "uvx",
-      "args": ["godot-livemcp"]
+      "args": [
+        "--from",
+        "git+https://github.com/Nionk/Godot-LiveMCP.git",
+        "godot-livemcp"
+      ]
     }
   }
 }
 ```
 
-See [docs/clients.md](docs/clients.md) for copy-paste configs for Antigravity, Claude Code, Cursor, and Windsurf, plus local repository development setup, CLI flags, and `GODOT_BIN`.
+Once published to PyPI, `"args": ["godot-livemcp"]` also works. See [docs/clients.md](docs/clients.md) for copy-paste configs for Antigravity, Claude Code, Cursor, and Windsurf, plus local repository development setup, CLI flags, and `GODOT_BIN`.
+
+The MCP server automatically sends built-in `instructions` during `initialize` so connected AI agents immediately know the workflow and Soft Pause rules. For deeper agent recipes and a drop-in Agent Skill, see [docs/agent-guide.md](docs/agent-guide.md) and [docs/skills/godot-livemcp/SKILL.md](docs/skills/godot-livemcp/SKILL.md).
 
 ### 3. Launch or attach
 
@@ -123,8 +129,10 @@ The companion serves a zero-build, token-driven dark studio viewer from `server/
 
 ## Documentation
 
+- [MCP Client Setup and CLI Guide](docs/clients.md): copy-paste configs (GitHub `uvx`, PyPI `uvx`, and local clone) for Antigravity, Claude Code, Cursor, and Windsurf, CLI flags, and `GODOT_BIN` discovery.
+- [Agent Playbook](docs/agent-guide.md): operational guide and JSON recipes for AI agents (continuous movement, 3D/2D camera zoom, 9:16 checks, deterministic `step_ticks`, `paused_by_user` protocol, and `CLAUDE.md`/`GEMINI.md` snippet).
+- [Drop-in Agent Skill](docs/skills/godot-livemcp/SKILL.md): ready-to-copy `SKILL.md` for Antigravity and Claude Code skill directories.
 - [Wire Protocol Specification](docs/protocol.md): session discovery manifest schema, WebSocket auth handshake, all JSON-RPC 2.0 methods and error codes, `GAV1` binary frame layout, and Companion Web Server HTTP/WS API.
-- [MCP Client Setup and CLI Guide](docs/clients.md): configs for Antigravity, Claude Code, Cursor, and Windsurf, CLI flags, and `GODOT_BIN` discovery.
 - [Addon README](addons/godot_livemcp/README.md): standalone guide packaged inside the Godot Asset Library archive.
 
 ## Local Development and Verification

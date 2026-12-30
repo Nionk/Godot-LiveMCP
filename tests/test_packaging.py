@@ -69,7 +69,13 @@ def _iter_authored_files(repo_root: Path) -> list[Path]:
                 continue
             files.append(path)
 
-    for rel_doc in ("docs/protocol.md", "docs/clients.md", "README.md"):
+    for rel_doc in (
+        "docs/protocol.md",
+        "docs/clients.md",
+        "docs/agent-guide.md",
+        "docs/skills/godot-livemcp/SKILL.md",
+        "README.md",
+    ):
         doc_path = repo_root / rel_doc
         assert doc_path.is_file(), f"Missing required documentation file: {doc_path}"
         files.append(doc_path)

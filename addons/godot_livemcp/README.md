@@ -30,20 +30,24 @@ Godot LiveMCP is a pure GDScript runtime bridge addon for Godot 4.4+ that lets M
 
 ## Quickstart
 
-1. Configure your MCP client (Antigravity, Claude Code, Cursor, or Windsurf) to launch the companion server:
+1. Configure your MCP client (Antigravity, Claude Code, Cursor, or Windsurf) to launch the companion server (directly from GitHub before PyPI release, or with `"args": ["godot-livemcp"]` once published to PyPI):
 
    ```json
    {
      "mcpServers": {
        "godot-livemcp": {
          "command": "uvx",
-         "args": ["godot-livemcp"]
+         "args": [
+           "--from",
+           "git+https://github.com/Nionk/Godot-LiveMCP.git",
+           "godot-livemcp"
+         ]
        }
      }
    }
    ```
 
-   You can copy this JSON directly from the **Copy MCP Config** button in the **LiveMCP** editor dock.
+   You can also copy the standard PyPI JSON snippet directly from the **Copy MCP Config** button in the **LiveMCP** editor dock.
 
 2. Run your game from Godot with **F5** (or ask your AI client to call `godot_launch` with your project path).
 3. In your AI client, call `godot_list_sessions` and `godot_connect` to attach to the running F5 session, or open the Live Web Viewer via `godot_open_viewer` or the **Open Web Viewer** button in the dock.

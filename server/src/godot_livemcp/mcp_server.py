@@ -115,6 +115,20 @@ class _ActivityTracker:
         self.status = "ok"
 
 
+MCP_SERVER_INSTRUCTIONS = """Godot LiveMCP controls and observes a running Godot 4.4+ game over localhost WebSocket with an optional human Live Web Viewer.
+
+Recommended workflow:
+1. Connect or launch: call godot_list_sessions first to see if the user already started the game from the Godot Editor (F5). If a matching session exists, call godot_connect; otherwise call godot_launch with the project path (use headless=false for visual inspection or headless=true for fast logic/telemetry checks).
+2. Human oversight: call godot_open_viewer when the user wants to watch live, peek from another camera angle, or pause agent control.
+3. Discover controls and state: call godot_list_actions, godot_scene_tree, and godot_telemetry before injecting input.
+4. Observe efficiently: use godot_set_view for detached_3d (free_3d or orbit_3d with presets front/side_right/side_left/back/top/three_quarter/low_angle, distance, fov), detached_2d (free_2d/follow_2d, zoom), or aspect_preset (landscape_md, portrait_md 9:16, square). Prefer godot_run_sequence with capture_interval_ticks or godot_capture_burst to inspect motion in one contact-sheet image rather than many single godot_look calls.
+5. Deterministic physics debugging: use godot_time_control (pause, step_ticks with capture_after=true, set_time_scale, resume) paired with godot_physics_query and godot_logs.
+6. Release held inputs: whenever you send godot_input with mode="press", always send a matching mode="release" afterward (or prefer timed mode="hold"/"tap" with default wait=true).
+7. Respect human Soft Pause: if any mutating tool returns status="paused_by_user", do NOT retry mutating calls in a loop. Read-only inspection (godot_look, godot_telemetry, godot_scene_tree, godot_inspect_node, godot_physics_query, godot_logs) remains available; inform the user and wait until they click Resume in the Live Web Viewer.
+8. Security defaults: godot_call_method and warp_mouse are disabled by default (opt-in in Godot Project Settings / LiveMCP dock). Never attempt to bypass PERMISSION_DENIED errors.
+"""
+
+
 def create_mcp_server(
     session: GodotSessionManager,
     web_server: ViewerWebServer,
@@ -123,9 +137,12 @@ def create_mcp_server(
     *,
     lifespan: Callable[[MCPServer[Any]], AbstractAsyncContextManager[Any]] | None = None,
 ) -> MCPServer:
-    """Create the Phase 0 Godot LiveMCP server using mcp 2.x MCPServer."""
+    """Create the Godot LiveMCP server using mcp 2.x MCPServer."""
     mcp = MCPServer(
         name="godot-livemcp",
+        title="Godot LiveMCP",
+        description="Live runtime visual inspection, input control, telemetry, and web viewer bridge for Godot 4.4+.",
+        instructions=MCP_SERVER_INSTRUCTIONS,
         version=__version__,
         log_level="WARNING",
         lifespan=lifespan,
