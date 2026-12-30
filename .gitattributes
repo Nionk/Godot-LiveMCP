@@ -1,3 +1,7 @@
 # Export only addons/godot_livemcp/ in Godot Asset Library archives.
 * export-ignore
-addons/godot_livemcp/** -export-ignore
+/addons -export-ignore
+/addons/ -export-ignore
+/addons/godot_livemcp -export-ignore
+/addons/godot_livemcp/ -export-ignore
+/addons/godot_livemcp/** -export-ignore

@@ -29,8 +29,14 @@ def test_gitattributes_exports_only_addon(repo_root: Path) -> None:
         ".gitattributes",
         "README.md",
         "godot_agent_bridge_research.md",
+        "addons/other_plugin/foo.gd",
+        "uv.lock",
     ]
     exported_paths = [
+        "addons",
+        "addons/",
+        "addons/godot_livemcp",
+        "addons/godot_livemcp/",
         "addons/godot_livemcp/plugin.cfg",
         "addons/godot_livemcp/runtime/bridge_entry.gd",
     ]
