@@ -231,6 +231,42 @@ async def test_scene_tree_filtering_and_max_nodes_truncation(
         assert truncated["node_count"] == 3
         assert truncated["truncated"] is True
 
+        # Filtered traversal with nested matching nodes must enforce max_nodes pre-order.
+        node3d_classes = {
+            "Node3D",
+            "DirectionalLight3D",
+            "Camera3D",
+            "StaticBody3D",
+            "CharacterBody3D",
+            "MeshInstance3D",
+            "CollisionShape3D",
+        }
+
+        def _count_matching_nodes(node: dict[str, Any] | None) -> int:
+            if not isinstance(node, dict):
+                return 0
+            total = 1 if node.get("type") in node3d_classes else 0
+            for child in node.get("children", []):
+                total += _count_matching_nodes(child)
+            return total
+
+        for limit in (2, 3, 4):
+            filtered_trunc = await manager.rpc(
+                "telemetry.scene_tree",
+                {
+                    "root_path": "/root/Main3D",
+                    "max_depth": 4,
+                    "class_filter": "Node3D",
+                    "max_nodes": limit,
+                },
+                timeout=5.0,
+            )
+            actual_matches = _count_matching_nodes(filtered_trunc["root"])
+            assert actual_matches <= limit
+            assert filtered_trunc["node_count"] == actual_matches
+            assert filtered_trunc["node_count"] == limit
+            assert filtered_trunc["truncated"] is True
+
         with pytest.raises(GodotRpcError) as exc_info:
             await manager.rpc(
                 "telemetry.scene_tree",

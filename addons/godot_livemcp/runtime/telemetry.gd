@@ -590,6 +590,11 @@ func _traverse_scene_tree(
 	var self_matches: bool = true
 	if has_filter:
 		self_matches = _node_matches_filters(node, class_filter, group_filter)
+		if self_matches:
+			if int(state["count"]) >= max_nodes:
+				state["truncated"] = true
+				return null
+			state["count"] = int(state["count"]) + 1
 	else:
 		if int(state["count"]) >= max_nodes:
 			state["truncated"] = true
@@ -600,7 +605,7 @@ func _traverse_scene_tree(
 	if depth < max_depth:
 		var child_count: int = node.get_child_count()
 		for i: int in range(child_count):
-			if not has_filter and int(state["count"]) >= max_nodes:
+			if int(state["count"]) >= max_nodes:
 				state["truncated"] = true
 				break
 			var child: Node = node.get_child(i)
@@ -610,16 +615,8 @@ func _traverse_scene_tree(
 			if child_entry is Dictionary:
 				child_entries.append(child_entry as Dictionary)
 
-	if has_filter:
-		if not self_matches and child_entries.is_empty():
-			return null
-		if self_matches:
-			if int(state["count"]) >= max_nodes:
-				state["truncated"] = true
-				if child_entries.is_empty():
-					return null
-			else:
-				state["count"] = int(state["count"]) + 1
+	if has_filter and not self_matches and child_entries.is_empty():
+		return null
 
 	return {
 		"name": String(node.name),
