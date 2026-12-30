@@ -11,6 +11,7 @@ import os
 import shutil
 import subprocess
 import webbrowser
+from collections import deque
 from pathlib import Path
 from typing import Any, Coroutine
 
@@ -29,6 +30,8 @@ _WS_CLOSE_UNAUTHORIZED = 4001
 _MJPG_BOUNDARY = "frame"
 _MJPG_QUEUE_SIZE = 2
 _MJPG_POLL_INTERVAL_S = 0.1
+_WS_FRAME_QUEUE_SIZE = 2
+_WS_TEXT_QUEUE_SIZE = 64
 _VIEWER_DIR = Path(__file__).resolve().parent / "viewer"
 _APP_BROWSER_CANDIDATES = (
     "chrome",
@@ -39,6 +42,38 @@ _APP_BROWSER_CANDIDATES = (
     "brave",
     "brave-browser",
 )
+
+
+class _WsClientState:
+    """Per-client bounded send queues driven by a single ordered writer task."""
+
+    __slots__ = ("ws", "frame_queue", "text_queue", "wakeup", "closed", "writer_task")
+
+    def __init__(self, ws: web.WebSocketResponse) -> None:
+        self.ws = ws
+        self.frame_queue: deque[bytes] = deque(maxlen=_WS_FRAME_QUEUE_SIZE)
+        self.text_queue: deque[str] = deque(maxlen=_WS_TEXT_QUEUE_SIZE)
+        self.wakeup: asyncio.Event = asyncio.Event()
+        self.closed: bool = False
+        self.writer_task: asyncio.Task[None] | None = None
+
+    def enqueue_frame(self, data: bytes) -> None:
+        if self.closed or self.ws.closed:
+            return
+        self.frame_queue.append(data)
+        self.wakeup.set()
+
+    def enqueue_text(self, text: str) -> None:
+        if self.closed or self.ws.closed:
+            return
+        self.text_queue.append(text)
+        self.wakeup.set()
+
+    def close_queue(self) -> None:
+        self.closed = True
+        self.frame_queue.clear()
+        self.text_queue.clear()
+        self.wakeup.set()
 
 
 class ViewerWebServer:
@@ -61,7 +96,7 @@ class ViewerWebServer:
 
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
-        self._ws_clients: set[web.WebSocketResponse] = set()
+        self._ws_clients: dict[web.WebSocketResponse, _WsClientState] = {}
         self._mjpg_clients: set[asyncio.Queue[bytes | None]] = set()
         self._stream_active_requested = False
         self._bg_tasks: set[asyncio.Task[Any]] = set()
@@ -153,14 +188,19 @@ class ViewerWebServer:
         self._session.set_frame_callback(None)
         self._session.set_event_callback(None)
 
-        ws_clients = list(self._ws_clients)
+        ws_clients = list(self._ws_clients.values())
         self._ws_clients.clear()
-        for ws in ws_clients:
-            if not ws.closed:
+        writer_tasks: list[asyncio.Task[None]] = []
+        for client in ws_clients:
+            client.close_queue()
+            if not client.ws.closed:
                 try:
-                    await ws.close(code=1001, message=b"Server shutting down")
+                    await client.ws.close(code=1001, message=b"Server shutting down")
                 except Exception:
                     pass
+            if client.writer_task is not None and not client.writer_task.done():
+                client.writer_task.cancel()
+                writer_tasks.append(client.writer_task)
 
         mjpg_clients = list(self._mjpg_clients)
         self._mjpg_clients.clear()
@@ -172,8 +212,9 @@ class ViewerWebServer:
         for task in tasks:
             if not task.done():
                 task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        all_tasks = [*tasks, *writer_tasks]
+        if all_tasks:
+            await asyncio.gather(*all_tasks, return_exceptions=True)
 
         runner = self._runner
         self._runner = None
@@ -187,11 +228,12 @@ class ViewerWebServer:
 
     def broadcast_frame(self, frame_bytes: bytes) -> None:
         self._latest_raw_frame = frame_bytes
-        for ws in list(self._ws_clients):
-            if ws.closed:
-                self._ws_clients.discard(ws)
+        for ws, client in list(self._ws_clients.items()):
+            if client.closed or ws.closed:
+                client.close_queue()
+                self._ws_clients.pop(ws, None)
                 continue
-            self._schedule_task(self._send_ws_bytes(ws, frame_bytes))
+            client.enqueue_frame(frame_bytes)
 
         if self._mjpg_clients:
             try:
@@ -208,17 +250,17 @@ class ViewerWebServer:
             if (
                 isinstance(params, dict)
                 and params.get("status") == "connected"
-                and self.has_stream_clients
                 and not self._stopping
             ):
                 self._schedule_task(self.sync_stream_state())
 
         payload = json.dumps({"type": "event", "event": event}, separators=(",", ":"))
-        for ws in list(self._ws_clients):
-            if ws.closed:
-                self._ws_clients.discard(ws)
+        for ws, client in list(self._ws_clients.items()):
+            if client.closed or ws.closed:
+                client.close_queue()
+                self._ws_clients.pop(ws, None)
                 continue
-            self._schedule_task(self._send_ws_text(ws, payload))
+            client.enqueue_text(payload)
 
     async def sync_stream_state(self) -> None:
         desired = self.has_stream_clients
@@ -404,16 +446,25 @@ class ViewerWebServer:
             }
         )
 
-        self._ws_clients.add(ws)
+        client = _WsClientState(ws)
+        client.writer_task = asyncio.create_task(self._ws_writer_loop(client))
+        self._ws_clients[ws] = client
         try:
             await self._on_stream_client_added()
             async for msg in ws:
                 if msg.type == WSMsgType.TEXT:
-                    self._handle_ws_text_message(ws, msg.data)
+                    self._handle_ws_text_message(client, msg.data)
                 elif msg.type in (WSMsgType.CLOSE, WSMsgType.ERROR):
                     break
         finally:
-            self._ws_clients.discard(ws)
+            self._ws_clients.pop(ws, None)
+            client.close_queue()
+            if client.writer_task is not None and not client.writer_task.done():
+                client.writer_task.cancel()
+                try:
+                    await client.writer_task
+                except (asyncio.CancelledError, Exception):
+                    pass
             if not self._stopping:
                 await self._on_stream_client_removed()
         return ws
@@ -433,7 +484,7 @@ class ViewerWebServer:
             return False
         return self._token_matches(data.get("token"))
 
-    def _handle_ws_text_message(self, ws: web.WebSocketResponse, raw: str) -> None:
+    def _handle_ws_text_message(self, client: _WsClientState, raw: str) -> None:
         try:
             data = json.loads(raw)
         except (TypeError, json.JSONDecodeError):
@@ -441,7 +492,7 @@ class ViewerWebServer:
         if not isinstance(data, dict):
             return
         if data.get("type") == "ping":
-            self._schedule_task(self._send_ws_text(ws, json.dumps({"type": "pong"})))
+            client.enqueue_text(json.dumps({"type": "pong"}))
 
     async def _handle_snapshot(self, request: web.Request) -> web.StreamResponse:
         denied = self._validate_host_and_origin(request)
@@ -611,8 +662,8 @@ class ViewerWebServer:
     async def _on_stream_client_removed(self) -> None:
         if not self.has_stream_clients and self._stream_active_requested:
             self._stream_active_requested = False
-            if self._session.is_connected:
-                await self._safe_set_stream_enabled(False)
+            # Always propagate disable even while disconnected so reconnect stays at 0 FPS.
+            await self._safe_set_stream_enabled(False)
 
     async def _safe_set_stream_enabled(self, enabled: bool) -> None:
         try:
@@ -648,23 +699,31 @@ class ViewerWebServer:
         if exc is not None:
             logger.debug("Viewer background task failed: %s", exc)
 
-    async def _send_ws_bytes(self, ws: web.WebSocketResponse, data: bytes) -> None:
-        if ws.closed:
-            self._ws_clients.discard(ws)
-            return
+    async def _ws_writer_loop(self, client: _WsClientState) -> None:
         try:
-            await ws.send_bytes(data)
-        except Exception:
-            self._ws_clients.discard(ws)
-
-    async def _send_ws_text(self, ws: web.WebSocketResponse, text: str) -> None:
-        if ws.closed:
-            self._ws_clients.discard(ws)
-            return
-        try:
-            await ws.send_str(text)
-        except Exception:
-            self._ws_clients.discard(ws)
+            while not client.closed and not self._stopping and not client.ws.closed:
+                while client.text_queue or client.frame_queue:
+                    if client.closed or self._stopping or client.ws.closed:
+                        return
+                    if client.text_queue:
+                        text = client.text_queue.popleft()
+                        await client.ws.send_str(text)
+                    else:
+                        frame = client.frame_queue.popleft()
+                        await client.ws.send_bytes(frame)
+                client.wakeup.clear()
+                if client.closed or self._stopping or client.ws.closed:
+                    return
+                if client.text_queue or client.frame_queue:
+                    continue
+                await client.wakeup.wait()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("Viewer WS writer closed: %s", exc)
+        finally:
+            client.close_queue()
+            self._ws_clients.pop(client.ws, None)
 
 
 def _is_request_disconnected(request: web.Request) -> bool:

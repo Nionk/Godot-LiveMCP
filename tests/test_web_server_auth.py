@@ -16,7 +16,7 @@ from godot_livemcp.config import ServerConfig
 from godot_livemcp.discovery import SessionManifest
 from godot_livemcp.frame_buffer import FrameRingBuffer
 from godot_livemcp.pause_gate import PauseGate
-from godot_livemcp.protocol import Gav1Frame, encode_gav1
+from godot_livemcp.protocol import Gav1Frame, decode_gav1, encode_gav1
 from godot_livemcp.mcp_server import create_mcp_server
 from godot_livemcp.web_server import ViewerWebServer
 
@@ -402,5 +402,102 @@ async def test_godot_look_returns_image_and_metadata_and_sessions_hide_token(
         assert payload["count"] == 1
         assert "token" not in payload["sessions"][0]
         assert "super-secret-session-token" not in list_blocks[0].text
+    finally:
+        await server.stop()
+
+
+async def test_disconnect_during_reconnect_keeps_stream_disabled_0fps() -> None:
+    server, session, _frame_buffer, _pause_gate = await _start_server(connected=True)
+    base = f"http://127.0.0.1:{server.port}"
+    token = server.viewer_token
+
+    try:
+        async with aiohttp.ClientSession() as client:
+            async with client.ws_connect(
+                f"{base}/ws/viewer?token={token}",
+                headers={"Origin": base},
+            ) as ws:
+                ok_msg = await asyncio.wait_for(ws.receive_json(), timeout=2.0)
+                assert ok_msg["type"] == "auth_ok"
+                assert session.stream_calls == [True]
+
+                # Simulate Godot dropping connection while viewer is still attached.
+                session.connected = False
+                server.broadcast_event(
+                    {"method": "event.connection_status", "params": {"status": "reconnecting"}}
+                )
+                ev = await asyncio.wait_for(ws.receive_json(), timeout=2.0)
+                assert ev["type"] == "event"
+
+            # Last viewer disconnected while Godot is disconnected: disable must still fire.
+            deadline = asyncio.get_running_loop().time() + 2.0
+            while session.stream_calls != [True, False] and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.02)
+            assert session.stream_calls == [True, False]
+            assert server.has_stream_clients is False
+
+            # When Godot reconnects with zero viewers attached, reconcile must keep stream False.
+            session.connected = True
+            server.broadcast_event(
+                {"method": "event.connection_status", "params": {"status": "connected"}}
+            )
+            deadline = asyncio.get_running_loop().time() + 2.0
+            while len(session.stream_calls) < 3 and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.02)
+            assert session.stream_calls == [True, False, False]
+    finally:
+        await server.stop()
+
+
+async def test_ws_burst_drops_oldest_frames_with_bounded_queue_and_tasks() -> None:
+    server, _session, _frame_buffer, _pause_gate = await _start_server(connected=True)
+    base = f"http://127.0.0.1:{server.port}"
+    token = server.viewer_token
+
+    try:
+        async with aiohttp.ClientSession() as client:
+            async with client.ws_connect(
+                f"{base}/ws/viewer?token={token}",
+                headers={"Origin": base},
+            ) as ws:
+                ok_msg = await asyncio.wait_for(ws.receive_json(), timeout=2.0)
+                assert ok_msg["type"] == "auth_ok"
+                assert len(server._ws_clients) == 1
+                client_state = next(iter(server._ws_clients.values()))
+
+                orig_send_bytes = client_state.ws.send_bytes
+                in_flight = asyncio.Event()
+                release = asyncio.Event()
+                paused_once = False
+
+                async def gated_send_bytes(data: bytes) -> None:
+                    nonlocal paused_once
+                    if not paused_once:
+                        paused_once = True
+                        in_flight.set()
+                        await release.wait()
+                    await orig_send_bytes(data)
+
+                client_state.ws.send_bytes = gated_send_bytes  # type: ignore[method-assign]
+
+                server.broadcast_frame(encode_gav1(_make_frame(1)))
+                await asyncio.wait_for(in_flight.wait(), timeout=2.0)
+
+                for frame_id in range(2, 21):
+                    server.broadcast_frame(encode_gav1(_make_frame(frame_id)))
+
+                assert len(server._bg_tasks) == 0
+                assert len(client_state.frame_queue) == 2
+                queued_ids = [decode_gav1(raw).frame_id for raw in client_state.frame_queue]
+                assert queued_ids == [19, 20]
+
+                release.set()
+
+                received_ids: list[int] = []
+                for _ in range(3):
+                    msg = await asyncio.wait_for(ws.receive(), timeout=2.0)
+                    assert msg.type == aiohttp.WSMsgType.BINARY
+                    received_ids.append(decode_gav1(msg.data).frame_id)
+                assert received_ids == [1, 19, 20]
     finally:
         await server.stop()
