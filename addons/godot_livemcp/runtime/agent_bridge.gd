@@ -2,11 +2,13 @@ extends Node
 
 const SessionDiscovery := preload("res://addons/godot_livemcp/runtime/session_discovery.gd")
 const WsServer := preload("res://addons/godot_livemcp/runtime/ws_server.gd")
+const ViewRig := preload("res://addons/godot_livemcp/runtime/view_rig.gd")
 
 const DEFAULT_PORT: int = 18765
 
 var _discovery: SessionDiscovery = null
 var _ws_server: WsServer = null
+var _view_rig: ViewRig = null
 var _telemetry_providers: Dictionary = {}
 var _virtual_mouse_position: Vector2 = Vector2.ZERO
 var _active: bool = false
@@ -28,15 +30,23 @@ func _ready() -> void:
 	_ws_server.client_authenticated.connect(_on_client_authenticated)
 	_ws_server.client_disconnected.connect(_on_client_disconnected)
 	_ws_server.register_handler("ping", _handle_ping)
+	_ws_server.register_handler("stream.set_enabled", _handle_stream_set_enabled)
+	_ws_server.register_handler("view.capture_once", _handle_view_capture_once)
+
+	_view_rig = ViewRig.new(self, _ws_server)
 
 	var bound_port: int = _ws_server.start(preferred_port, token, _build_auth_metadata)
 	if bound_port <= 0:
+		_view_rig.shutdown()
+		_view_rig = null
 		_ws_server = null
 		return
 
 	_discovery = SessionDiscovery.new()
 	var write_err: Error = _discovery.write_initial(bound_port, token)
 	if write_err != OK:
+		_view_rig.shutdown()
+		_view_rig = null
 		_ws_server.stop()
 		_ws_server = null
 		_discovery.remove_manifest()
@@ -49,6 +59,8 @@ func _ready() -> void:
 func _process(_delta: float) -> void:
 	if _ws_server != null:
 		_ws_server.poll()
+	if _view_rig != null:
+		_view_rig.poll()
 	_flush_manifest_if_dirty()
 
 
@@ -67,6 +79,10 @@ func is_active() -> bool:
 
 func get_ws_server() -> WsServer:
 	return _ws_server
+
+
+func get_view_rig() -> ViewRig:
+	return _view_rig
 
 
 func get_session_discovery() -> SessionDiscovery:
@@ -140,6 +156,62 @@ func _handle_ping(req_id: Variant, _params: Dictionary) -> void:
 	})
 
 
+func _handle_stream_set_enabled(req_id: Variant, params: Dictionary) -> void:
+	if _ws_server == null or _view_rig == null:
+		return
+	var enabled: bool = false
+	var raw_enabled: Variant = params.get("enabled", false)
+	if raw_enabled is bool:
+		enabled = raw_enabled as bool
+
+	var fps: int = int(ProjectSettings.get_setting("godot_livemcp/capture/default_fps", ViewRig.DEFAULT_FPS))
+	var raw_fps: Variant = params.get("fps", null)
+	if raw_fps is int or raw_fps is float:
+		fps = int(raw_fps)
+
+	var quality: float = float(ProjectSettings.get_setting("godot_livemcp/capture/default_jpeg_quality", ViewRig.DEFAULT_JPEG_QUALITY))
+	var raw_quality: Variant = params.get("jpeg_quality", null)
+	if raw_quality is float or raw_quality is int:
+		quality = float(raw_quality)
+
+	_view_rig.set_stream_enabled(enabled, fps, quality)
+	var actual_enabled: bool = _view_rig.is_stream_enabled()
+	set_viewer_active(actual_enabled)
+	_ws_server.send_result(req_id, {
+		"stream_enabled": actual_enabled,
+		"fps": _view_rig.get_stream_fps(),
+	})
+
+
+func _handle_view_capture_once(req_id: Variant, params: Dictionary) -> void:
+	if _ws_server == null or _view_rig == null:
+		return
+	var view_override: Dictionary = {}
+	var raw_override: Variant = params.get("view_override", null)
+	if raw_override is Dictionary:
+		view_override = raw_override as Dictionary
+
+	var quality: float = float(ProjectSettings.get_setting("godot_livemcp/capture/default_jpeg_quality", ViewRig.DEFAULT_JPEG_QUALITY))
+	var raw_quality: Variant = params.get("jpeg_quality", null)
+	if raw_quality is float or raw_quality is int:
+		quality = float(raw_quality)
+
+	_view_rig.capture_agent_frame(
+		func(ok: bool, payload: Dictionary) -> void:
+			if _ws_server == null:
+				return
+			if ok:
+				_ws_server.send_result(req_id, payload)
+			else:
+				var code: int = int(payload.get("code", ViewRig.ERR_CAPTURE_FAILED))
+				var message: String = str(payload.get("message", "CAPTURE_FAILED"))
+				var data: Variant = payload.get("data", null)
+				_ws_server.send_error(req_id, code, message, data),
+		view_override,
+		quality
+	)
+
+
 func _on_client_authenticated(client_name: String, viewer_url: Variant) -> void:
 	_connected_client_name = client_name
 	_viewer_url = viewer_url
@@ -149,9 +221,11 @@ func _on_client_authenticated(client_name: String, viewer_url: Variant) -> void:
 
 
 func _on_client_disconnected() -> void:
+	if _view_rig != null:
+		_view_rig.set_stream_enabled(false)
+	set_viewer_active(false)
 	_connected_client_name = null
 	_viewer_url = null
-	_viewer_active = false
 	_manifest_status = "listening"
 	_manifest_dirty = true
 
@@ -169,6 +243,9 @@ func _cleanup() -> void:
 		return
 	_cleaned_up = true
 	_active = false
+	if _view_rig != null:
+		_view_rig.shutdown()
+		_view_rig = null
 	if _ws_server != null:
 		_ws_server.stop()
 		_ws_server = null
