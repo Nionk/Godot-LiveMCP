@@ -1,8 +1,12 @@
 extends RefCounted
 
+const Telemetry := preload("res://addons/godot_livemcp/runtime/telemetry.gd")
+const WatchpointEngine := preload("res://addons/godot_livemcp/runtime/watchpoint_engine.gd")
+
 const ERR_PERMISSION_DENIED: int = -32030
 const ERR_INVALID_INPUT: int = -32031
 const ERR_INPUT_BUSY: int = -32032
+const ERR_SIM_PAUSED: int = -32042
 
 const MAX_SEQUENCE_CAPTURES: int = 16
 const MAX_SEQUENCE_STEPS: int = 256
@@ -17,6 +21,7 @@ const DEFAULT_MAX_TELEMETRY_SAMPLES: int = 240
 const MAX_TRACKED_NODES: int = 16
 const MAX_TRACKED_PROPS_PER_NODE: int = 16
 const VALID_TELEMETRY_MODES: PackedStringArray = ["none", "on_capture", "per_tick"]
+const VALID_TELEMETRY_DIFF_MODES: PackedStringArray = ["full", "delta"]
 
 const VALID_KINDS: PackedStringArray = [
 	"action",
@@ -45,6 +50,12 @@ const VALID_STEP_TYPES: PackedStringArray = [
 var _owner: Node = null
 var _capture_provider: Callable = Callable()
 var _telemetry_provider: Callable = Callable()
+var _sim_tick_provider: Callable = Callable()
+var _pause_arbiter: Object = null
+var _log_capture: Object = null
+var _watchpoints: WatchpointEngine = null
+var _has_pre_physics_hook: bool = false
+var _active_seq_freeze_locks: Array[String] = []
 
 var _held_actions: Dictionary = {}
 var _held_keys: Dictionary = {}
@@ -69,6 +80,40 @@ func set_capture_provider(capture_provider: Callable) -> void:
 
 func set_telemetry_provider(telemetry_provider: Callable) -> void:
 	_telemetry_provider = telemetry_provider
+
+
+func set_sim_tick_provider(provider: Callable) -> void:
+	_sim_tick_provider = provider
+
+
+func set_pause_arbiter(arbiter: Object) -> void:
+	_pause_arbiter = arbiter
+
+
+func set_has_pre_physics_hook(enabled: bool) -> void:
+	_has_pre_physics_hook = enabled
+
+
+func set_log_capture(log_capture: Object) -> void:
+	_log_capture = log_capture
+
+
+func _disarm_watchpoints() -> void:
+	if _watchpoints != null:
+		_watchpoints.disarm()
+
+
+func _get_sim_tick() -> int:
+	if _sim_tick_provider.is_valid():
+		return int(_sim_tick_provider.call())
+	return Engine.get_physics_frames()
+
+
+func _release_all_sequence_freeze_locks() -> void:
+	if _pause_arbiter != null and _pause_arbiter.has_method("release_freeze_lock"):
+		for lock_id: String in _active_seq_freeze_locks:
+			_pause_arbiter.call("release_freeze_lock", lock_id)
+	_active_seq_freeze_locks.clear()
 
 
 func get_virtual_mouse_position() -> Vector2:
@@ -123,14 +168,24 @@ func cancel_all(drop_callbacks: bool = false) -> Array[String]:
 	if not _active_sequence.is_empty():
 		var seq: Dictionary = _active_sequence
 		_active_sequence = {}
+		_disarm_watchpoints()
+		_release_all_sequence_freeze_locks()
 		if not drop_callbacks:
 			var seq_cb: Callable = seq.get("callback", Callable()) as Callable
 			if seq_cb.is_valid():
 				var cancel_tree: SceneTree = _get_tree()
+				var cancel_paused: bool = cancel_tree != null and cancel_tree.paused
+				var cancel_eng_tick: int = Engine.get_physics_frames()
+				var cancel_sim_tick: int = _get_sim_tick()
 				var cancel_res: Dictionary = {
 					"ok": true,
 					"cancelled": true,
-					"paused": cancel_tree != null and cancel_tree.paused,
+					"sim_paused": cancel_paused,
+					"paused": cancel_paused,
+					"sim_tick": cancel_sim_tick,
+					"started_sim_tick": int(seq.get("started_sim_tick", cancel_sim_tick)),
+					"ended_sim_tick": cancel_sim_tick,
+					"engine_physics_tick": cancel_eng_tick,
 					"started_while_paused": bool(seq.get("started_while_paused", false)),
 					"timeline": seq.get("timeline", []),
 					"frames": _compact_frames(seq.get("frames", []) as Array),
@@ -270,6 +325,37 @@ func run_sequence(params: Dictionary, callback: Callable) -> void:
 	if raw_pause_after is bool:
 		pause_after = raw_pause_after as bool
 
+	var auto_resume: bool = false
+	var raw_auto_resume: Variant = params.get("auto_resume", false)
+	if raw_auto_resume is bool:
+		auto_resume = raw_auto_resume as bool
+
+	var release_inputs_after: bool = true
+	var raw_release_after: Variant = params.get("release_inputs_after", true)
+	if raw_release_after is bool:
+		release_inputs_after = raw_release_after as bool
+
+	var capture_sync: String = "best_effort"
+	var raw_capture_sync: Variant = params.get("capture_sync", null)
+	if raw_capture_sync != null:
+		if not (raw_capture_sync is String):
+			if callback.is_valid():
+				callback.call(false, _make_error(
+					ERR_INVALID_INPUT,
+					"INVALID_INPUT: 'capture_sync' must be 'exact_freeze' or 'best_effort'",
+					"INVALID_INPUT"
+				))
+			return
+		capture_sync = (raw_capture_sync as String).strip_edges().to_lower()
+		if capture_sync != "exact_freeze" and capture_sync != "best_effort":
+			if callback.is_valid():
+				callback.call(false, _make_error(
+					ERR_INVALID_INPUT,
+					"INVALID_INPUT: Unsupported capture_sync '%s' (expected 'exact_freeze' or 'best_effort')" % capture_sync,
+					"INVALID_INPUT"
+				))
+			return
+
 	var record_telemetry: String = "none"
 	var raw_tel_mode: Variant = params.get("record_telemetry", "none")
 	if raw_tel_mode != null:
@@ -311,25 +397,85 @@ func run_sequence(params: Dictionary, callback: Callable) -> void:
 	if raw_inc_perf is bool:
 		include_performance = raw_inc_perf as bool
 
+	var include_custom: bool = true
+	var raw_inc_custom: Variant = params.get("include_custom", true)
+	if raw_inc_custom is bool:
+		include_custom = raw_inc_custom as bool
+
+	var telemetry_diff_mode: String = "full"
+	var raw_diff_mode: Variant = params.get("telemetry_diff_mode", "full")
+	if raw_diff_mode != null:
+		if not (raw_diff_mode is String):
+			if callback.is_valid():
+				callback.call(false, _make_error(
+					ERR_INVALID_INPUT,
+					"INVALID_INPUT: 'telemetry_diff_mode' must be 'full' or 'delta'",
+					"INVALID_INPUT"
+				))
+			return
+		telemetry_diff_mode = (raw_diff_mode as String).strip_edges().to_lower()
+		if not VALID_TELEMETRY_DIFF_MODES.has(telemetry_diff_mode):
+			if callback.is_valid():
+				callback.call(false, _make_error(
+					ERR_INVALID_INPUT,
+					"INVALID_INPUT: Unsupported telemetry_diff_mode '%s' (expected 'full' or 'delta')" % telemetry_diff_mode,
+					"INVALID_INPUT"
+				))
+			return
+
+	var wp_parse: Dictionary = WatchpointEngine.parse_config(params.get("stop_on", null))
+	if not bool(wp_parse.get("ok", false)):
+		if callback.is_valid():
+			callback.call(false, wp_parse["error"] as Dictionary)
+		return
+	var wp_config: Dictionary = wp_parse.get("config", {}) as Dictionary
+
 	var tree: SceneTree = _get_tree()
 	var started_while_paused: bool = tree != null and tree.paused
 
 	if step_list.is_empty():
-		if pause_after and tree != null:
-			tree.paused = true
+		if pause_after:
+			if _pause_arbiter != null and _pause_arbiter.has_method("set_user_paused"):
+				_pause_arbiter.call("set_user_paused", true)
+			elif tree != null:
+				tree.paused = true
 		if callback.is_valid():
+			var empty_paused: bool = tree != null and tree.paused
+			var empty_sim_tick: int = _get_sim_tick()
+			var empty_eng_tick: int = Engine.get_physics_frames()
 			var empty_res: Dictionary = {
 				"ok": true,
-				"paused": tree != null and tree.paused,
+				"sim_paused": empty_paused,
+				"paused": empty_paused,
+				"sim_tick": empty_sim_tick,
+				"started_sim_tick": empty_sim_tick,
+				"ended_sim_tick": empty_sim_tick,
+				"engine_physics_tick": empty_eng_tick,
 				"started_while_paused": started_while_paused,
+				"active_actions": get_active_actions(),
 				"timeline": [],
 				"frames": [],
 			}
 			if record_telemetry == "per_tick":
 				empty_res["telemetry_samples"] = []
 				empty_res["telemetry_truncated"] = false
+				empty_res["telemetry_diff_mode"] = telemetry_diff_mode
 			callback.call(true, empty_res)
 		return
+
+	if started_while_paused:
+		if not auto_resume:
+			if callback.is_valid():
+				callback.call(false, _make_error(
+					ERR_SIM_PAUSED,
+					"SIM_PAUSED: SceneTree is currently paused; call time.control('resume') or pass auto_resume=true",
+					"SIM_PAUSED"
+				))
+			return
+		if _pause_arbiter != null and _pause_arbiter.has_method("set_user_paused"):
+			_pause_arbiter.call("set_user_paused", false)
+		elif tree != null:
+			tree.paused = false
 
 	var compiled: Dictionary = _compile_sequence_steps(step_list)
 	if not bool(compiled.get("ok", false)):
@@ -337,34 +483,61 @@ func run_sequence(params: Dictionary, callback: Callable) -> void:
 			callback.call(false, compiled["error"] as Dictionary)
 		return
 
+	var has_watchpoints: bool = not wp_config.is_empty()
+	if has_watchpoints:
+		if _watchpoints == null:
+			_watchpoints = WatchpointEngine.new(_owner)
+		var arm_res: Dictionary = _watchpoints.arm(wp_config, tree, _log_capture)
+		if not bool(arm_res.get("ok", false)):
+			if callback.is_valid():
+				callback.call(false, arm_res["error"] as Dictionary)
+			return
+	else:
+		_disarm_watchpoints()
+
 	var compiled_steps: Array[Dictionary] = compiled["steps"] as Array[Dictionary]
 	var min_end_tick: int = int(compiled["min_end_tick"])
 	var min_end_ms: int = int(compiled["min_end_ms"])
 	var now_tick: int = Engine.get_physics_frames()
+	var now_sim_tick: int = _get_sim_tick()
 	var now_ms: int = Time.get_ticks_msec()
 
 	_sequence_generation += 1
 	_active_sequence = {
 		"generation": _sequence_generation,
+		"started_first_tick": not _has_pre_physics_hook,
 		"started_tick": now_tick,
+		"started_sim_tick": now_sim_tick,
+		"ended_sim_tick": now_sim_tick,
 		"started_ms": now_ms,
 		"elapsed_ticks": 0,
 		"steps": compiled_steps,
 		"next_step_idx": 0,
+		"due_captures": [],
 		"min_end_tick": min_end_tick,
 		"min_end_ms": min_end_ms,
 		"active_subtasks": 0,
 		"steps_done": false,
+		"awaiting_pause_after": false,
 		"pause_after": pause_after,
+		"release_inputs_after": release_inputs_after,
+		"pressed_actions": {},
+		"pressed_keys": {},
+		"pressed_mouse_buttons": {},
 		"paused_applied": false,
 		"started_while_paused": started_while_paused,
+		"capture_sync": capture_sync,
 		"record_telemetry": record_telemetry,
 		"track_nodes": track_nodes_map,
+		"compiled_track_nodes": Telemetry.compile_track_nodes(track_nodes_map),
 		"active_marker": "",
 		"active_marker_used": false,
 		"telemetry_interval_ticks": telemetry_interval_ticks,
 		"max_telemetry_samples": max_telemetry_samples,
 		"include_performance": include_performance,
+		"include_custom": include_custom,
+		"telemetry_diff_mode": telemetry_diff_mode,
+		"last_telemetry_state": {},
 		"next_telemetry_tick": 0,
 		"telemetry_samples": [],
 		"telemetry_truncated": false,
@@ -375,23 +548,71 @@ func run_sequence(params: Dictionary, callback: Callable) -> void:
 		"max_captures": max_captures,
 		"captures_requested": 0,
 		"pending_captures": 0,
+		"has_watchpoints": has_watchpoints,
+		"triggered": false,
+		"triggered_watchpoint": {},
+		"trigger_telemetry": {},
+		"trigger_logs": [],
+		"post_trigger_remaining": 0,
+		"post_trigger_pause": true,
+		"post_trigger_capture": true,
+		"pre_trigger_max": int(wp_config.get("pre_trigger_frames", 0)),
+		"pre_trigger_buffer": [],
+		"pre_trigger_in_flight": false,
+		"pre_trigger_next_tick": 0,
 		"timeline": [],
 		"frames": [],
 		"capture_errors": [],
 		"callback": callback,
 	}
 
-	_advance_active_sequence(0, 0)
-	_maybe_finalize_sequence()
+	if not _has_pre_physics_hook:
+		_advance_pre_physics_sequence(0, 0)
+		_advance_post_physics_sequence(0, 0)
+		_maybe_finalize_sequence()
+
+
+func on_pre_physics_tick() -> void:
+	var tree: SceneTree = _get_tree()
+	if tree != null and tree.paused:
+		return
+	_advance_active_tasks()
+	if not _active_sequence.is_empty():
+		if bool(_active_sequence.get("steps_done", false)):
+			return
+		var elapsed_ticks: int = 0
+		var elapsed_ms: int = 0
+		if not bool(_active_sequence.get("started_first_tick", false)):
+			_active_sequence["started_first_tick"] = true
+			_active_sequence["started_tick"] = Engine.get_physics_frames()
+			_active_sequence["started_sim_tick"] = _get_sim_tick()
+			_active_sequence["started_ms"] = Time.get_ticks_msec()
+			_active_sequence["elapsed_ticks"] = 0
+		else:
+			elapsed_ticks = int(_active_sequence["elapsed_ticks"]) + 1
+			_active_sequence["elapsed_ticks"] = elapsed_ticks
+			elapsed_ms = Time.get_ticks_msec() - int(_active_sequence["started_ms"])
+		_advance_pre_physics_sequence(elapsed_ticks, elapsed_ms)
 
 
 func on_physics_tick() -> void:
-	_advance_active_tasks()
+	var tree: SceneTree = _get_tree()
+	if tree != null and tree.paused:
+		return
+	if not _has_pre_physics_hook:
+		_advance_active_tasks()
 	if not _active_sequence.is_empty():
-		var elapsed_ticks: int = int(_active_sequence["elapsed_ticks"]) + 1
-		_active_sequence["elapsed_ticks"] = elapsed_ticks
+		if bool(_active_sequence.get("steps_done", false)):
+			return
+		if not bool(_active_sequence.get("started_first_tick", false)):
+			return
+		var elapsed_ticks: int = int(_active_sequence["elapsed_ticks"])
 		var elapsed_ms: int = Time.get_ticks_msec() - int(_active_sequence["started_ms"])
-		_advance_active_sequence(elapsed_ticks, elapsed_ms)
+		if not _has_pre_physics_hook:
+			elapsed_ticks += 1
+			_active_sequence["elapsed_ticks"] = elapsed_ticks
+			_advance_pre_physics_sequence(elapsed_ticks, elapsed_ms)
+		_advance_post_physics_sequence(elapsed_ticks, elapsed_ms)
 		_maybe_finalize_sequence()
 
 
@@ -402,6 +623,10 @@ func _advance_active_tasks() -> void:
 	var idx: int = 0
 	while idx < _active_tasks.size():
 		var task: Dictionary = _active_tasks[idx]
+		if bool(task.get("skip_next_pre_tick", false)):
+			task["skip_next_pre_tick"] = false
+			idx += 1
+			continue
 		var finished: bool = _tick_task(task, now_ms)
 		if finished:
 			_active_tasks.remove_at(idx)
@@ -500,12 +725,15 @@ func _tick_task(task: Dictionary, now_ms: int) -> bool:
 	return true
 
 
-func _advance_active_sequence(elapsed_ticks: int, elapsed_ms: int) -> void:
+func _advance_pre_physics_sequence(elapsed_ticks: int, elapsed_ms: int) -> void:
 	if _active_sequence.is_empty():
 		return
 	var seq: Dictionary = _active_sequence
+	if bool(seq.get("triggered", false)):
+		return
 	var steps: Array[Dictionary] = seq["steps"] as Array[Dictionary]
 	var timeline: Array = seq["timeline"] as Array
+	var due_captures: Array = seq["due_captures"] as Array
 	var cur_tick: int = Engine.get_physics_frames()
 
 	while int(seq["next_step_idx"]) < steps.size():
@@ -529,19 +757,8 @@ func _advance_active_sequence(elapsed_ticks: int, elapsed_ms: int) -> void:
 			"elapsed_ms": elapsed_ms,
 		}
 		if step_type == "capture":
-			var label: String = str(step.get("label", ""))
-			if label.is_empty():
-				label = "step_%d_t=%d" % [int(step["orig_index"]), cur_tick]
-			var cap_ok: bool = _trigger_sequence_capture(
-				seq,
-				label,
-				step.get("view_override", {}) as Dictionary,
-				float(step.get("jpeg_quality", 0.75))
-			)
-			event_entry["label"] = label
-			event_entry["captured"] = cap_ok
-			if not cap_ok:
-				event_entry["skipped"] = "max_captures_reached"
+			due_captures.append({"step": step, "event_entry": event_entry})
+			timeline.append(event_entry)
 		elif step_type == "marker":
 			var m_label: String = str(step.get("label", ""))
 			if m_label.is_empty():
@@ -549,8 +766,9 @@ func _advance_active_sequence(elapsed_ticks: int, elapsed_ms: int) -> void:
 			seq["active_marker"] = m_label
 			seq["active_marker_used"] = false
 			event_entry["label"] = m_label
+			timeline.append(event_entry)
 		elif step_type == "wait":
-			pass
+			timeline.append(event_entry)
 		else:
 			var spec: Dictionary = step["spec"] as Dictionary
 			var kind: String = str(spec["kind"])
@@ -565,7 +783,96 @@ func _advance_active_sequence(elapsed_ticks: int, elapsed_ms: int) -> void:
 				_start_timed_task(spec, Callable(), true)
 			else:
 				_execute_instant_input(spec)
-		timeline.append(event_entry)
+				if mode == "press":
+					_record_sequence_pressed_input(seq, spec)
+			timeline.append(event_entry)
+
+
+func _advance_post_physics_sequence(elapsed_ticks: int, elapsed_ms: int) -> void:
+	if _active_sequence.is_empty():
+		return
+	var seq: Dictionary = _active_sequence
+	var steps: Array[Dictionary] = seq["steps"] as Array[Dictionary]
+	var due_captures: Array = seq["due_captures"] as Array
+	var cur_tick: int = Engine.get_physics_frames()
+
+	# Post-trigger countdown path (if watchpoint already fired with post_trigger_ticks > 0).
+	if bool(seq.get("triggered", false)):
+		var rem: int = int(seq.get("post_trigger_remaining", 0))
+		if rem > 0:
+			rem -= 1
+			seq["post_trigger_remaining"] = rem
+			if rem <= 0:
+				if bool(seq.get("post_trigger_capture", true)) and DisplayServer.get_name() != "headless":
+					_trigger_sequence_capture(seq, "post_trigger t=%d" % _get_sim_tick(), {}, 0.75, true)
+				_finish_watchpoint_stop(seq, bool(seq.get("post_trigger_pause", true)))
+		return
+
+	# Watchpoint evaluation (0 ms idle when has_watchpoints == false).
+	if bool(seq.get("has_watchpoints", false)) and _watchpoints != null and _watchpoints.is_armed():
+		var wp_tree: SceneTree = _get_tree()
+		var wp_hit: Dictionary = _watchpoints.evaluate_tick(wp_tree, _get_sim_tick(), cur_tick, elapsed_ticks)
+		if not wp_hit.is_empty():
+			var pause_on_trig: bool = _watchpoints.get_pause_on_trigger()
+			var cap_on_trig: bool = _watchpoints.get_capture_on_trigger()
+			var post_ticks: int = _watchpoints.get_post_trigger_ticks()
+			var trig_logs: Array = _watchpoints.collect_trigger_logs(50)
+			_watchpoints.disarm()
+
+			seq["triggered"] = true
+			seq["triggered_watchpoint"] = wp_hit
+			seq["trigger_telemetry"] = _collect_sequence_telemetry(seq, elapsed_ticks, false)
+			seq["trigger_logs"] = trig_logs
+			_release_sequence_inputs(seq)
+			_cancel_sequence_subtasks(seq)
+
+			# Prepend any pre-trigger rolling frames before the trigger capture.
+			var pre_buf: Array = seq.get("pre_trigger_buffer", []) as Array
+			if not pre_buf.is_empty():
+				var f_arr: Array = seq["frames"] as Array
+				for pre_item: Variant in pre_buf:
+					if pre_item is Dictionary:
+						f_arr.append(pre_item as Dictionary)
+				pre_buf.clear()
+
+			if cap_on_trig and DisplayServer.get_name() != "headless":
+				_trigger_sequence_capture(seq, "trigger t=%d" % _get_sim_tick(), {}, 0.75, true)
+
+			if post_ticks > 0:
+				seq["post_trigger_remaining"] = post_ticks
+				seq["post_trigger_pause"] = pause_on_trig
+				seq["post_trigger_capture"] = cap_on_trig
+			else:
+				_finish_watchpoint_stop(seq, pause_on_trig)
+			return
+
+		# Pre-trigger rolling frame buffer (when requested and graphical).
+		var pre_max: int = int(seq.get("pre_trigger_max", 0))
+		if pre_max > 0 and DisplayServer.get_name() != "headless" and not bool(seq.get("pre_trigger_in_flight", false)):
+			if elapsed_ticks >= int(seq.get("pre_trigger_next_tick", 0)):
+				seq["pre_trigger_next_tick"] = elapsed_ticks + 2
+				_capture_pre_trigger_frame(seq, pre_max)
+
+	if not due_captures.is_empty():
+		var batch: Array = due_captures.duplicate()
+		due_captures.clear()
+		for item_v: Variant in batch:
+			var item: Dictionary = item_v as Dictionary
+			var step: Dictionary = item["step"] as Dictionary
+			var event_entry: Dictionary = item["event_entry"] as Dictionary
+			var label: String = str(step.get("label", ""))
+			if label.is_empty():
+				label = "step_%d_t=%d" % [int(step["orig_index"]), cur_tick]
+			var cap_ok: bool = _trigger_sequence_capture(
+				seq,
+				label,
+				step.get("view_override", {}) as Dictionary,
+				float(step.get("jpeg_quality", 0.75))
+			)
+			event_entry["label"] = label
+			event_entry["captured"] = cap_ok
+			if not cap_ok:
+				event_entry["skipped"] = "max_captures_reached"
 
 	# Interval captures (at most one per tick to avoid duplicate captures).
 	var interval_ticks: int = int(seq["capture_interval_ticks"])
@@ -592,7 +899,7 @@ func _advance_active_sequence(elapsed_ticks: int, elapsed_ms: int) -> void:
 		seq["next_telemetry_tick"] = elapsed_ticks + int(seq["telemetry_interval_ticks"])
 		var samples: Array = seq["telemetry_samples"] as Array
 		if samples.size() < int(seq["max_telemetry_samples"]):
-			var sample: Dictionary = _collect_sequence_telemetry(seq, elapsed_ticks)
+			var sample: Dictionary = _collect_sequence_telemetry(seq, elapsed_ticks, true)
 			if not sample.is_empty():
 				samples.append(sample)
 		else:
@@ -602,40 +909,189 @@ func _advance_active_sequence(elapsed_ticks: int, elapsed_ms: int) -> void:
 	var past_min_end: bool = elapsed_ticks >= int(seq["min_end_tick"]) and elapsed_ms >= int(seq["min_end_ms"])
 	var no_subtasks: bool = int(seq["active_subtasks"]) <= 0
 	if all_steps_fired and past_min_end and no_subtasks:
+		_disarm_watchpoints()
+		if bool(seq.get("release_inputs_after", true)):
+			_release_sequence_inputs(seq)
 		seq["steps_done"] = true
+		seq["ended_sim_tick"] = _get_sim_tick()
 		if bool(seq.get("pause_after", false)) and not bool(seq.get("paused_applied", false)):
 			seq["paused_applied"] = true
+			if _pause_arbiter != null and _pause_arbiter.has_method("request_user_pause_after_physics_step"):
+				var seq_gen: int = int(seq["generation"])
+				seq["awaiting_pause_after"] = true
+				_pause_arbiter.call(
+					"request_user_pause_after_physics_step",
+					func() -> void:
+						if _active_sequence.is_empty() or int(_active_sequence.get("generation", -1)) != seq_gen:
+							return
+						_active_sequence["awaiting_pause_after"] = false
+						_active_sequence["ended_sim_tick"] = _get_sim_tick()
+						_maybe_finalize_sequence()
+				)
+			else:
+				var pause_tree: SceneTree = _get_tree()
+				if pause_tree != null:
+					pause_tree.paused = true
+
+
+func _record_sequence_pressed_input(seq: Dictionary, spec: Dictionary) -> void:
+	var kind: String = str(spec.get("kind", ""))
+	if kind == "action" and spec.has("action"):
+		var pa: Dictionary = seq["pressed_actions"] as Dictionary
+		pa[str(spec["action"])] = true
+	elif kind == "key" and spec.has("keycode"):
+		var pk: Dictionary = seq["pressed_keys"] as Dictionary
+		pk[int(spec["keycode"])] = str(spec.get("key", ""))
+	elif kind == "mouse_button" or kind == "mouse_click":
+		var pm: Dictionary = seq["pressed_mouse_buttons"] as Dictionary
+		pm[int(spec.get("button", MOUSE_BUTTON_LEFT))] = bool(spec.get("warp_mouse", false))
+
+
+func _release_sequence_inputs(seq: Dictionary) -> void:
+	var pa: Dictionary = seq.get("pressed_actions", {}) as Dictionary
+	for action_name: Variant in pa.keys():
+		var name_str: String = str(action_name)
+		if _held_actions.has(name_str):
+			_inject_action(name_str, false, 0.0)
+	pa.clear()
+
+	var pk: Dictionary = seq.get("pressed_keys", {}) as Dictionary
+	for key_raw: Variant in pk.keys():
+		var key_id: int = int(key_raw)
+		if _held_keys.has(key_id):
+			_inject_key(str(pk[key_raw]), key_id as Key, false)
+	pk.clear()
+
+	var pm: Dictionary = seq.get("pressed_mouse_buttons", {}) as Dictionary
+	for btn_raw: Variant in pm.keys():
+		var btn_id: int = int(btn_raw)
+		if _held_mouse_buttons.has(btn_id):
+			var pos: Vector2 = _held_mouse_buttons[btn_id] as Vector2
+			_inject_mouse_button(btn_id as MouseButton, pos, false, false, false)
+	pm.clear()
+
+
+func _finish_watchpoint_stop(seq: Dictionary, pause_on_trigger: bool) -> void:
+	seq["steps_done"] = true
+	seq["ended_sim_tick"] = _get_sim_tick()
+	if pause_on_trigger and not bool(seq.get("paused_applied", false)):
+		seq["paused_applied"] = true
+		if _pause_arbiter != null and _pause_arbiter.has_method("request_user_pause_after_physics_step"):
+			var seq_gen: int = int(seq["generation"])
+			seq["awaiting_pause_after"] = true
+			_pause_arbiter.call(
+				"request_user_pause_after_physics_step",
+				func() -> void:
+					if _active_sequence.is_empty() or int(_active_sequence.get("generation", -1)) != seq_gen:
+						return
+					_active_sequence["awaiting_pause_after"] = false
+					_active_sequence["ended_sim_tick"] = _get_sim_tick()
+					_maybe_finalize_sequence()
+			)
+		else:
 			var pause_tree: SceneTree = _get_tree()
 			if pause_tree != null:
 				pause_tree.paused = true
+
+
+func _cancel_sequence_subtasks(seq: Dictionary) -> void:
+	var seq_gen: int = int(seq.get("generation", -1))
+	var idx: int = _active_tasks.size() - 1
+	while idx >= 0:
+		var t: Dictionary = _active_tasks[idx]
+		if bool(t.get("sequence_subtask", false)) and int(t.get("sequence_generation", -2)) == seq_gen:
+			_release_spec(t["spec"] as Dictionary)
+			_active_tasks.remove_at(idx)
+		idx -= 1
+	seq["active_subtasks"] = 0
+
+
+func _capture_pre_trigger_frame(seq: Dictionary, pre_max: int) -> void:
+	if not _capture_provider.is_valid():
+		return
+	var seq_gen: int = int(seq["generation"])
+	var req_sim: int = _get_sim_tick()
+	var req_eng: int = Engine.get_physics_frames()
+	var req_ms: int = _now_unix_ms()
+	seq["pre_trigger_in_flight"] = true
+	var done_pre: Callable = func(ok: bool, payload: Dictionary) -> void:
+		if _active_sequence.is_empty() or int(_active_sequence.get("generation", -1)) != seq_gen:
+			return
+		_active_sequence["pre_trigger_in_flight"] = false
+		if not ok or bool(_active_sequence.get("triggered", false)):
+			return
+		var f_entry: Dictionary = {
+			"label": "pre t=%d" % req_sim,
+			"frame_id": int(payload.get("frame_id", 0)),
+			"width": int(payload.get("width", 0)),
+			"height": int(payload.get("height", 0)),
+			"sim_tick": int(payload.get("sim_tick", req_sim)),
+			"requested_sim_tick": req_sim,
+			"captured_sim_tick": int(payload.get("captured_sim_tick", payload.get("sim_tick", req_sim))),
+			"engine_physics_tick": int(payload.get("engine_physics_tick", payload.get("physics_tick", req_eng))),
+			"physics_tick": int(payload.get("physics_tick", req_eng)),
+			"render_frame": int(payload.get("render_frame", Engine.get_frames_drawn())),
+			"sync_guarantee": str(payload.get("sync_guarantee", "best_effort")),
+			"timestamp_ms": int(payload.get("timestamp_ms", req_ms)),
+		}
+		if payload.has("jpeg_bytes"):
+			f_entry["jpeg_bytes"] = payload["jpeg_bytes"]
+		else:
+			f_entry["jpeg_base64"] = str(payload.get("jpeg_base64", ""))
+		var pre_buf: Array = _active_sequence["pre_trigger_buffer"] as Array
+		pre_buf.append(f_entry)
+		while pre_buf.size() > pre_max:
+			pre_buf.pop_front()
+	var arg_count: int = _capture_provider.get_argument_count()
+	if arg_count >= 5:
+		_capture_provider.call(done_pre, {}, 0.7, "best_effort", false)
+	elif arg_count == 4:
+		_capture_provider.call(done_pre, {}, 0.7, "best_effort")
+	else:
+		_capture_provider.call(done_pre, {}, 0.7)
 
 
 func _trigger_sequence_capture(
 	seq: Dictionary,
 	label: String,
 	view_override: Dictionary,
-	jpeg_quality: float
+	jpeg_quality: float,
+	bypass_limit: bool = false
 ) -> bool:
-	if int(seq["captures_requested"]) >= int(seq["max_captures"]):
+	if not bypass_limit and int(seq["captures_requested"]) >= int(seq["max_captures"]):
 		return false
 	if not _capture_provider.is_valid():
 		return false
 
 	var seq_gen: int = int(seq["generation"])
 	var requested_tick: int = Engine.get_physics_frames()
+	var requested_sim_tick: int = _get_sim_tick()
 	var requested_ms: int = _now_unix_ms()
-	var frame_telemetry: Dictionary = {}
+	var cap_sync: String = str(seq.get("capture_sync", "best_effort"))
 	var tel_mode: String = str(seq.get("record_telemetry", "none"))
-	if tel_mode == "on_capture" or tel_mode == "per_tick":
-		frame_telemetry = _collect_sequence_telemetry(seq, int(seq.get("elapsed_ticks", 0)))
+	var elapsed_at_req: int = int(seq.get("elapsed_ticks", 0))
+	var clamped_q: float = clampf(jpeg_quality, 0.3, 0.95)
 	var frames_arr: Array = seq["frames"] as Array
 	var slot_index: int = frames_arr.size()
 	frames_arr.append(null)
 	seq["captures_requested"] = int(seq["captures_requested"]) + 1
 	seq["pending_captures"] = int(seq["pending_captures"]) + 1
 
-	_capture_provider.call(
-		func(ok: bool, payload: Dictionary) -> void:
+	var start_capture: Callable = func(lock_id: String, already_frozen: bool, pre_tel: Dictionary) -> void:
+		if _active_sequence.is_empty() or int(_active_sequence.get("generation", -1)) != seq_gen:
+			if not lock_id.is_empty() and _pause_arbiter != null and _pause_arbiter.has_method("release_freeze_lock"):
+				_pause_arbiter.call("release_freeze_lock", lock_id)
+				_active_seq_freeze_locks.erase(lock_id)
+			return
+		var frame_telemetry: Dictionary = pre_tel
+		if frame_telemetry.is_empty() and (tel_mode == "on_capture" or tel_mode == "per_tick"):
+			frame_telemetry = _collect_sequence_telemetry(_active_sequence, elapsed_at_req)
+		var actual_req_sim: int = _get_sim_tick() if already_frozen else requested_sim_tick
+		var done_cb: Callable = func(ok: bool, payload: Dictionary) -> void:
+			if not lock_id.is_empty():
+				if _pause_arbiter != null and _pause_arbiter.has_method("release_freeze_lock"):
+					_pause_arbiter.call("release_freeze_lock", lock_id)
+				_active_seq_freeze_locks.erase(lock_id)
 			if _active_sequence.is_empty() or int(_active_sequence.get("generation", -1)) != seq_gen:
 				return
 			var cur_seq: Dictionary = _active_sequence
@@ -648,10 +1104,23 @@ func _trigger_sequence_capture(
 						"frame_id": int(payload.get("frame_id", 0)),
 						"width": int(payload.get("width", 0)),
 						"height": int(payload.get("height", 0)),
+						"sim_tick": int(payload.get("sim_tick", actual_req_sim)),
+						"requested_sim_tick": actual_req_sim,
+						"captured_sim_tick": int(payload.get("captured_sim_tick", payload.get("sim_tick", actual_req_sim))),
+						"engine_physics_tick": int(payload.get("engine_physics_tick", payload.get("physics_tick", requested_tick))),
 						"physics_tick": int(payload.get("physics_tick", requested_tick)),
+						"render_frame": int(payload.get("render_frame", Engine.get_frames_drawn())),
+						"sync_guarantee": str(payload.get("sync_guarantee", "exact" if already_frozen else "best_effort")),
+						"physics_interpolation_enabled": bool(payload.get("physics_interpolation_enabled", false)),
+						"physics_interpolation_fraction": float(payload.get("physics_interpolation_fraction", 0.0)),
 						"timestamp_ms": int(payload.get("timestamp_ms", requested_ms)),
-						"jpeg_base64": str(payload.get("jpeg_base64", "")),
 					}
+					if payload.has("jpeg_bytes"):
+						frame_entry["jpeg_bytes"] = payload["jpeg_bytes"]
+					else:
+						frame_entry["jpeg_base64"] = str(payload.get("jpeg_base64", ""))
+					if payload.has("_timing"):
+						frame_entry["_timing"] = payload["_timing"]
 					if not frame_telemetry.is_empty():
 						frame_entry["telemetry"] = frame_telemetry
 					cur_frames[slot_index] = frame_entry
@@ -659,16 +1128,38 @@ func _trigger_sequence_capture(
 				var errors_arr: Array = cur_seq["capture_errors"] as Array
 				errors_arr.append({
 					"label": label,
+					"sim_tick": actual_req_sim,
 					"physics_tick": requested_tick,
 					"timestamp_ms": requested_ms,
 					"code": int(payload.get("code", -32021)),
 					"message": str(payload.get("message", "CAPTURE_FAILED")),
 					"data": payload.get("data", null),
 				})
-			_maybe_finalize_sequence(),
-		view_override,
-		clampf(jpeg_quality, 0.3, 0.95)
-	)
+			_maybe_finalize_sequence()
+
+		var arg_count: int = _capture_provider.get_argument_count()
+		if arg_count >= 5:
+			_capture_provider.call(done_cb, view_override, clamped_q, cap_sync, already_frozen)
+		elif arg_count == 4:
+			_capture_provider.call(done_cb, view_override, clamped_q, cap_sync)
+		else:
+			_capture_provider.call(done_cb, view_override, clamped_q)
+
+	if cap_sync == "exact_freeze" and _pause_arbiter != null and _pause_arbiter.has_method("acquire_freeze_lock_after_physics_step"):
+		var lock_id: String = "seq_cap_%d_%d" % [seq_gen, slot_index]
+		_active_seq_freeze_locks.append(lock_id)
+		_pause_arbiter.call(
+			"acquire_freeze_lock_after_physics_step",
+			lock_id,
+			func() -> void:
+				start_capture.call(lock_id, true, {})
+		)
+		return true
+
+	var immediate_tel: Dictionary = {}
+	if tel_mode == "on_capture" or tel_mode == "per_tick":
+		immediate_tel = _collect_sequence_telemetry(seq, elapsed_at_req)
+	start_capture.call("", false, immediate_tel)
 	return true
 
 
@@ -677,43 +1168,147 @@ func _maybe_finalize_sequence() -> void:
 		return
 	if not bool(_active_sequence.get("steps_done", false)):
 		return
+	if bool(_active_sequence.get("awaiting_pause_after", false)):
+		return
 	if int(_active_sequence.get("pending_captures", 0)) > 0:
 		return
 
 	var seq: Dictionary = _active_sequence
 	_active_sequence = {}
+	_disarm_watchpoints()
+	_release_all_sequence_freeze_locks()
 	var cb: Callable = seq.get("callback", Callable()) as Callable
 	if not cb.is_valid():
 		return
 
 	var final_tree: SceneTree = _get_tree()
+	var final_paused: bool = final_tree != null and final_tree.paused
+	var final_sim_tick: int = _get_sim_tick()
+	var final_eng_tick: int = Engine.get_physics_frames()
 	var result: Dictionary = {
 		"ok": true,
-		"paused": final_tree != null and final_tree.paused,
+		"sim_paused": final_paused,
+		"paused": final_paused,
+		"sim_tick": final_sim_tick,
+		"started_sim_tick": int(seq.get("started_sim_tick", final_sim_tick)),
+		"ended_sim_tick": int(seq.get("ended_sim_tick", final_sim_tick)),
+		"engine_physics_tick": final_eng_tick,
 		"started_while_paused": bool(seq.get("started_while_paused", false)),
+		"active_actions": get_active_actions(),
 		"timeline": seq.get("timeline", []),
 		"frames": _compact_frames(seq.get("frames", []) as Array),
 	}
 	if str(seq.get("record_telemetry", "none")) == "per_tick":
 		result["telemetry_samples"] = seq.get("telemetry_samples", [])
 		result["telemetry_truncated"] = bool(seq.get("telemetry_truncated", false))
+		result["telemetry_diff_mode"] = str(seq.get("telemetry_diff_mode", "full"))
 	var cap_errors: Array = seq.get("capture_errors", []) as Array
 	if not cap_errors.is_empty():
 		result["capture_errors"] = cap_errors
+	if bool(seq.get("has_watchpoints", false)):
+		result["triggered"] = bool(seq.get("triggered", false))
+		if bool(seq.get("triggered", false)):
+			result["triggered_watchpoint"] = seq.get("triggered_watchpoint", {})
+			result["trigger_telemetry"] = seq.get("trigger_telemetry", {})
+			result["trigger_logs"] = seq.get("trigger_logs", [])
 	cb.call(true, result)
 
 
-func _collect_sequence_telemetry(seq: Dictionary, elapsed_ticks: int) -> Dictionary:
+func _collect_sequence_telemetry(seq: Dictionary, elapsed_ticks: int, apply_delta: bool = false) -> Dictionary:
 	if not _telemetry_provider.is_valid():
 		return {}
 	var inc_perf: bool = bool(seq.get("include_performance", false))
-	var tracked: Dictionary = seq.get("track_nodes", {}) as Dictionary
-	var raw: Variant = _telemetry_provider.call(inc_perf, true, tracked)
+	var inc_custom: bool = bool(seq.get("include_custom", true))
+	var compiled_tracked: Variant = seq.get("compiled_track_nodes", seq.get("track_nodes", {}))
+	var raw: Variant = _telemetry_provider.call(inc_perf, inc_custom, compiled_tracked)
 	if not (raw is Dictionary):
 		return {}
-	var snap: Dictionary = (raw as Dictionary).duplicate(true)
+	var snap: Dictionary = raw as Dictionary
 	snap["elapsed_ticks"] = elapsed_ticks
-	return snap
+	if not apply_delta or str(seq.get("telemetry_diff_mode", "full")) != "delta":
+		return snap
+	var prev_state: Dictionary = seq.get("last_telemetry_state", {}) as Dictionary
+	if prev_state.is_empty():
+		seq["last_telemetry_state"] = snap
+		return snap
+	var delta_snap: Dictionary = _compute_telemetry_delta(prev_state, snap)
+	seq["last_telemetry_state"] = snap
+	return delta_snap
+
+
+static func _compute_telemetry_delta(prev_snap: Dictionary, cur_snap: Dictionary) -> Dictionary:
+	var out: Dictionary = {
+		"sim_tick": cur_snap.get("sim_tick", 0),
+		"engine_physics_tick": cur_snap.get("engine_physics_tick", 0),
+		"physics_tick": cur_snap.get("physics_tick", 0),
+		"render_frame": cur_snap.get("render_frame", 0),
+		"sim_paused": cur_snap.get("sim_paused", false),
+		"paused": cur_snap.get("paused", false),
+		"elapsed_ticks": cur_snap.get("elapsed_ticks", 0),
+		"timestamp_ms": cur_snap.get("timestamp_ms", 0),
+	}
+	if cur_snap.has("tracked_nodes"):
+		var cur_tn: Dictionary = cur_snap["tracked_nodes"] as Dictionary
+		var prev_tn: Dictionary = prev_snap.get("tracked_nodes", {}) as Dictionary
+		var delta_tn: Dictionary = {}
+		for node_path: Variant in cur_tn.keys():
+			var cur_node_v: Variant = cur_tn[node_path]
+			if not prev_tn.has(node_path):
+				delta_tn[node_path] = cur_node_v
+			elif cur_node_v is Dictionary and prev_tn[node_path] is Dictionary:
+				var node_diff: Dictionary = _diff_flat_dict(prev_tn[node_path] as Dictionary, cur_node_v as Dictionary)
+				if not node_diff.is_empty():
+					delta_tn[node_path] = node_diff
+			elif not _variant_equal(prev_tn[node_path], cur_node_v):
+				delta_tn[node_path] = cur_node_v
+		out["tracked_nodes"] = delta_tn
+	for section_key: String in ["performance", "custom_monitors", "custom_providers", "missing_properties"]:
+		if cur_snap.has(section_key):
+			var cur_sec: Variant = cur_snap[section_key]
+			var prev_sec: Variant = prev_snap.get(section_key, {})
+			if cur_sec is Dictionary and prev_sec is Dictionary:
+				var sec_diff: Dictionary = _diff_flat_dict(prev_sec as Dictionary, cur_sec as Dictionary)
+				if not sec_diff.is_empty():
+					out[section_key] = sec_diff
+			elif not _variant_equal(prev_sec, cur_sec):
+				out[section_key] = cur_sec
+	if cur_snap.has("missing_nodes") and not _variant_equal(prev_snap.get("missing_nodes", []), cur_snap["missing_nodes"]):
+		out["missing_nodes"] = cur_snap["missing_nodes"]
+	return out
+
+
+static func _diff_flat_dict(prev_d: Dictionary, cur_d: Dictionary) -> Dictionary:
+	var diff: Dictionary = {}
+	for k: Variant in cur_d.keys():
+		if not prev_d.has(k) or not _variant_equal(prev_d[k], cur_d[k]):
+			diff[k] = cur_d[k]
+	return diff
+
+
+static func _variant_equal(a: Variant, b: Variant) -> bool:
+	var ta: int = typeof(a)
+	var tb: int = typeof(b)
+	if ta != tb:
+		return false
+	if ta == TYPE_DICTIONARY:
+		var da: Dictionary = a as Dictionary
+		var db: Dictionary = b as Dictionary
+		if da.size() != db.size():
+			return false
+		for k: Variant in da.keys():
+			if not db.has(k) or not _variant_equal(da[k], db[k]):
+				return false
+		return true
+	if ta == TYPE_ARRAY:
+		var aa: Array = a as Array
+		var ab: Array = b as Array
+		if aa.size() != ab.size():
+			return false
+		for i: int in range(aa.size()):
+			if not _variant_equal(aa[i], ab[i]):
+				return false
+		return true
+	return a == b
 
 
 func _get_tree() -> SceneTree:
@@ -751,6 +1346,7 @@ func _start_timed_task(spec: Dictionary, callback: Callable, is_subtask: bool) -
 		"callback": callback,
 		"sequence_subtask": is_subtask,
 		"sequence_generation": int(_active_sequence.get("generation", -1)) if is_subtask else -1,
+		"skip_next_pre_tick": (not is_subtask) and _has_pre_physics_hook,
 	}
 	_next_task_id += 1
 
@@ -937,6 +1533,7 @@ func _get_root_viewport() -> Viewport:
 
 func _compile_sequence_steps(raw_steps: Array) -> Dictionary:
 	var compiled: Array[Dictionary] = []
+	var cursor_tick: int = 0
 	var cursor_ms: float = 0.0
 	var cursor_use_ms: bool = false
 	var tps: float = maxf(1.0, float(Engine.physics_ticks_per_second))
@@ -964,12 +1561,13 @@ func _compile_sequence_steps(raw_steps: Array) -> Dictionary:
 			)}
 
 		var use_ms: bool = cursor_use_ms
-		var at_tick: int = 0
+		var at_tick: int = cursor_tick
 		var at_ms: int = 0
 		var has_at_tick: bool = step_dict.has("at_tick") and _is_number(step_dict["at_tick"])
 		var has_delay_ms: bool = step_dict.has("delay_ms") and _is_number(step_dict["delay_ms"])
 		if has_at_tick:
 			at_tick = maxi(0, int(step_dict["at_tick"]))
+			cursor_tick = at_tick
 			cursor_ms = float(at_tick) * (1000.0 / tps)
 			cursor_use_ms = false
 			use_ms = false
@@ -981,16 +1579,18 @@ func _compile_sequence_steps(raw_steps: Array) -> Dictionary:
 			use_ms = true
 			at_ms = int(round(cursor_ms))
 			at_tick = int(round(cursor_ms * tps / 1000.0))
+			cursor_tick = at_tick
 		elif step_type == "wait":
 			var has_wait_ticks: bool = step_dict.has("duration_ticks") and _is_number(step_dict["duration_ticks"])
 			var has_wait_ms: bool = step_dict.has("duration_ms") and _is_number(step_dict["duration_ms"])
 			if has_wait_ticks:
 				var wait_ticks: int = maxi(0, int(step_dict["duration_ticks"]))
+				cursor_tick += wait_ticks
 				cursor_ms += float(wait_ticks) * (1000.0 / tps)
 				cursor_use_ms = false
 				use_ms = false
+				at_tick = cursor_tick
 				at_ms = int(round(cursor_ms))
-				at_tick = int(round(cursor_ms * tps / 1000.0))
 			elif has_wait_ms:
 				var wait_ms: float = maxf(0.0, float(step_dict["duration_ms"]))
 				cursor_ms += wait_ms
@@ -998,6 +1598,7 @@ func _compile_sequence_steps(raw_steps: Array) -> Dictionary:
 				use_ms = true
 				at_ms = int(round(cursor_ms))
 				at_tick = int(round(cursor_ms * tps / 1000.0))
+				cursor_tick = at_tick
 			else:
 				return {"ok": false, "error": _make_error(
 					ERR_INVALID_INPUT,
@@ -1006,7 +1607,7 @@ func _compile_sequence_steps(raw_steps: Array) -> Dictionary:
 				)}
 		else:
 			at_ms = int(round(cursor_ms))
-			at_tick = int(round(cursor_ms * tps / 1000.0))
+			at_tick = cursor_tick if not cursor_use_ms else int(round(cursor_ms * tps / 1000.0))
 
 		var entry: Dictionary = {
 			"orig_index": i,
@@ -1076,10 +1677,18 @@ func _compile_sequence_steps(raw_steps: Array) -> Dictionary:
 		compiled.append(entry)
 
 	compiled.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
-		var ta: int = int(a["at_ms"])
-		var tb: int = int(b["at_ms"])
-		if ta != tb:
-			return ta < tb
+		var a_ms: bool = bool(a.get("use_ms", false))
+		var b_ms: bool = bool(b.get("use_ms", false))
+		if not a_ms and not b_ms:
+			var tick_a: int = int(a["at_tick"])
+			var tick_b: int = int(b["at_tick"])
+			if tick_a != tick_b:
+				return tick_a < tick_b
+		else:
+			var ta: int = int(a["at_ms"])
+			var tb: int = int(b["at_ms"])
+			if ta != tb:
+				return ta < tb
 		var oa: int = int(a["orig_index"])
 		var ob: int = int(b["orig_index"])
 		if oa != ob:

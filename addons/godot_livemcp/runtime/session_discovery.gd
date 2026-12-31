@@ -148,7 +148,28 @@ func _write_atomic() -> Error:
 	file.flush()
 	file.close()
 
-	var rename_err: Error = DirAccess.rename_absolute(_tmp_path, _manifest_path)
-	if rename_err == OK:
+	if OS.get_name() != "Windows":
+		FileAccess.set_unix_permissions(_tmp_path, FileAccess.UNIX_READ_OWNER | FileAccess.UNIX_WRITE_OWNER)
+
+	var rename_err: Error = ERR_CANT_CREATE
+	for attempt: int in range(3):
+		rename_err = DirAccess.rename_absolute(_tmp_path, _manifest_path)
+		if rename_err == OK:
+			_written = true
+			return OK
+		if attempt < 2:
+			OS.delay_msec(5)
+
+	# Windows fallback if target file was momentarily held open by a concurrent reader.
+	var direct_file: FileAccess = FileAccess.open(_manifest_path, FileAccess.WRITE)
+	if direct_file != null:
+		direct_file.store_string(json_text)
+		direct_file.flush()
+		direct_file.close()
+		if OS.get_name() != "Windows":
+			FileAccess.set_unix_permissions(_manifest_path, FileAccess.UNIX_READ_OWNER | FileAccess.UNIX_WRITE_OWNER)
+		if FileAccess.file_exists(_tmp_path):
+			DirAccess.remove_absolute(_tmp_path)
 		_written = true
+		return OK
 	return rename_err

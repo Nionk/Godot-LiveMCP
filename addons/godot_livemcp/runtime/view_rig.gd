@@ -52,11 +52,15 @@ const VALID_VIEW_SOURCES: PackedStringArray = ["main", "detached_3d", "detached_
 const VALID_CAMERA_MODES_3D: PackedStringArray = ["free_3d", "orbit_3d"]
 const VALID_CAMERA_MODES_2D: PackedStringArray = ["free_2d", "follow_2d"]
 const VALID_PROJECTIONS: PackedStringArray = ["perspective", "orthogonal"]
+const VALID_AVOID_OCCLUSION: PackedStringArray = ["off", "pull_in", "reposition"]
+const VALID_FORWARD_AXES: PackedStringArray = ["-z", "+z", "+x", "-x", "velocity"]
+const MAX_AUTO_FRAME_NODES: int = 1024
 
 const GAV1_MAGIC_G: int = 0x47
 const GAV1_MAGIC_A: int = 0x41
 const GAV1_MAGIC_V: int = 0x56
 const GAV1_MAGIC_1: int = 0x31
+const GAV2_MAGIC_2: int = 0x32
 
 
 class EncodeJob extends RefCounted:
@@ -71,8 +75,21 @@ class EncodeJob extends RefCounted:
 	var task_id: int = -1
 	var frame_id: int = 0
 	var timestamp_ms: int = 0
+	var created_ms: int = 0
+	var encode_ms: float = 0.0
 	var physics_tick: int = 0
+	var sim_tick: int = 0
+	var requested_sim_tick: int = 0
+	var captured_sim_tick: int = 0
+	var render_frame: int = 0
+	var sync_guarantee: String = "best_effort"
+	var sim_paused: bool = false
+	var physics_interpolation_enabled: bool = false
+	var physics_interpolation_fraction: float = 0.0
 	var config_generation: int = 0
+	var swap_rb: bool = false
+	var is_hdr_linear: bool = false
+	var readback_mode: String = "sync_texture"
 	var meta: Dictionary = {}
 	var callback: Callable = Callable()
 
@@ -80,6 +97,11 @@ class EncodeJob extends RefCounted:
 var _owner: Node = null
 var _ws_server: WsServer = null
 var _active_actions_provider: Callable = Callable()
+var _sim_tick_provider: Callable = Callable()
+var _pause_arbiter: Object = null
+var _post_draw_counter: int = 0
+var _post_draw_connected: bool = false
+var _next_freeze_lock_id: int = 1
 
 var _stream_enabled: bool = false
 var _stream_fps: int = DEFAULT_FPS
@@ -112,6 +134,9 @@ var _has_inherited_cull_mask: bool = false
 var _inherited_environment: Environment = null
 var _inherited_attributes: CameraAttributes = null
 var _last_auto_frame_bounds: Dictionary = {}
+var _last_occlusion_status: Dictionary = {}
+var _last_target_bone: String = ""
+var _last_scene_instance_id: int = 0
 
 var _sub_viewport_2d: SubViewport = null
 var _camera_2d: Camera2D = null
@@ -119,6 +144,10 @@ var _camera_2d: Camera2D = null
 var _agent_render_entry: Dictionary = {}
 var _agent_rd_in_flight: bool = false
 var _agent_rd_started_ms: int = 0
+var _agent_main_rd_entry: Dictionary = {}
+var _agent_main_rd_in_flight: bool = false
+var _agent_main_rd_started_ms: int = 0
+var _agent_main_rd_generation: int = 0
 
 var _stream_vp_armed: bool = false
 var _stream_vp_source: String = ""
@@ -128,6 +157,9 @@ var _stream_vp_generation: int = -1
 var _stream_vp_armed_ms: int = 0
 var _stream_vp_config: Dictionary = {}
 var _stream_vp_pose: Dictionary = {}
+var _stream_vp_render_pending: bool = false
+var _stream_vp_target_post_draw: int = 0
+var _stream_subviewport_renders: int = 0
 var _stream_rd_in_flight: bool = false
 var _stream_rd_started_ms: int = 0
 var _stream_rd_source: String = ""
@@ -136,6 +168,69 @@ var _stream_rd_source: String = ""
 func _init(owner: Node, ws_server: WsServer) -> void:
 	_owner = owner
 	_ws_server = ws_server
+	if not is_headless():
+		if not RenderingServer.frame_post_draw.is_connected(_on_frame_post_draw):
+			RenderingServer.frame_post_draw.connect(_on_frame_post_draw)
+			_post_draw_connected = true
+
+
+func set_sim_tick_provider(provider: Callable) -> void:
+	_sim_tick_provider = provider
+
+
+func set_pause_arbiter(arbiter: Object) -> void:
+	_pause_arbiter = arbiter
+
+
+func _get_sim_tick() -> int:
+	if _sim_tick_provider.is_valid():
+		return int(_sim_tick_provider.call())
+	return Engine.get_physics_frames()
+
+
+func _is_tree_paused() -> bool:
+	if _owner != null and is_instance_valid(_owner):
+		var tree: SceneTree = _owner.get_tree()
+		if tree != null:
+			return tree.paused
+	return false
+
+
+func _is_physics_interpolation_enabled() -> bool:
+	if _owner != null and is_instance_valid(_owner):
+		var tree: SceneTree = _owner.get_tree()
+		if tree != null and "physics_interpolation" in tree:
+			return bool(tree.get("physics_interpolation"))
+	return false
+
+
+func _build_capture_stamp(entry: Dictionary) -> Dictionary:
+	var cur_sim: int = _get_sim_tick()
+	var cur_eng: int = Engine.get_physics_frames()
+	var req_sim: int = int(entry.get("requested_sim_tick", cur_sim))
+	var guarantee: String = str(entry.get("sync_guarantee", "best_effort"))
+	return {
+		"sim_tick": cur_sim,
+		"requested_sim_tick": req_sim,
+		"captured_sim_tick": cur_sim,
+		"engine_physics_tick": cur_eng,
+		"physics_tick": cur_eng,
+		"render_frame": Engine.get_frames_drawn(),
+		"sync_guarantee": guarantee,
+		"sim_paused": _is_tree_paused(),
+		"physics_interpolation_enabled": _is_physics_interpolation_enabled(),
+		"physics_interpolation_fraction": Engine.get_physics_interpolation_fraction(),
+		"timestamp_ms": SessionDiscovery.now_ms(),
+	}
+
+
+func _release_entry_freeze_lock(entry: Dictionary) -> void:
+	var lock_id: String = str(entry.get("freeze_lock_id", ""))
+	if lock_id.is_empty():
+		return
+	entry["freeze_lock_id"] = ""
+	if _pause_arbiter != null and _pause_arbiter.has_method("release_freeze_lock"):
+		_pause_arbiter.call("release_freeze_lock", lock_id)
 
 
 static func is_headless() -> bool:
@@ -156,6 +251,10 @@ func get_stream_fps() -> int:
 
 func get_stream_quality() -> float:
 	return _stream_quality
+
+
+func get_stream_subviewport_renders() -> int:
+	return _stream_subviewport_renders
 
 
 func get_agent_view_config() -> Dictionary:
@@ -196,6 +295,7 @@ func set_stream_enabled(
 	_stream_enabled = true
 	_next_stream_capture_ms_f = 0.0
 	_last_stream_drawn_frame = -1
+	_stream_subviewport_renders = 0
 
 
 func set_agent_view_config(partial: Dictionary) -> Dictionary:
@@ -220,12 +320,16 @@ func set_agent_view_config(partial: Dictionary) -> Dictionary:
 		if next_source == "detached_3d":
 			if should_reset_3d:
 				_capture_main_camera_inheritance()
-			if _ensure_subviewport_3d(false) != null:
+			var vp3: SubViewport = _ensure_subviewport_3d(false)
+			if vp3 != null:
+				vp3.size = _resolve_detached_size(_agent_view_config)
 				_apply_camera_3d_config(_agent_view_config, should_reset_3d)
 			if not _stream_enabled and _agent_render_entry.is_empty():
 				_disable_subviewport(_sub_viewport_3d)
 		elif next_source == "detached_2d":
-			if _ensure_subviewport_2d(false) != null:
+			var vp2: SubViewport = _ensure_subviewport_2d(false)
+			if vp2 != null:
+				vp2.size = _resolve_detached_size(_agent_view_config)
 				_apply_camera_2d_config(_agent_view_config)
 			if not _stream_enabled and _agent_render_entry.is_empty():
 				_disable_subviewport(_sub_viewport_2d)
@@ -313,6 +417,7 @@ func clear_peek() -> Dictionary:
 
 func on_client_disconnected() -> void:
 	_agent_rd_generation += 1
+	_agent_main_rd_generation += 1
 	_stream_rd_generation += 1
 	_stream_config_generation += 1
 	_stream_enabled = false
@@ -321,10 +426,19 @@ func on_client_disconnected() -> void:
 	_fps_actual = 0.0
 	_last_stream_sent_ms = 0
 	_last_stream_drawn_frame = -1
+	for entry: Dictionary in _pending_captures:
+		_release_entry_freeze_lock(entry)
 	_pending_captures.clear()
+	if not _agent_render_entry.is_empty():
+		_release_entry_freeze_lock(_agent_render_entry)
 	_agent_render_entry = {}
 	_agent_rd_in_flight = false
 	_agent_rd_started_ms = 0
+	if not _agent_main_rd_entry.is_empty():
+		_release_entry_freeze_lock(_agent_main_rd_entry)
+	_agent_main_rd_entry = {}
+	_agent_main_rd_in_flight = false
+	_agent_main_rd_started_ms = 0
 	_stream_rd_in_flight = false
 	_stream_rd_started_ms = 0
 	_stream_rd_source = ""
@@ -339,7 +453,9 @@ func disable_subviewports() -> void:
 func capture_agent_frame(
 	callback: Callable,
 	view_override: Dictionary = {},
-	jpeg_quality: float = DEFAULT_JPEG_QUALITY
+	jpeg_quality: float = DEFAULT_JPEG_QUALITY,
+	capture_sync: String = "best_effort",
+	already_frozen: bool = false
 ) -> void:
 	if not callback.is_valid():
 		return
@@ -358,6 +474,17 @@ func capture_agent_frame(
 			"code": ERR_CAPTURE_FAILED,
 			"message": "CAPTURE_FAILED: View rig owner is unavailable",
 			"data": {"code": "CAPTURE_FAILED"},
+		})
+		return
+
+	var norm_sync: String = capture_sync.strip_edges().to_lower()
+	if norm_sync.is_empty():
+		norm_sync = "best_effort"
+	if norm_sync != "exact_freeze" and norm_sync != "best_effort":
+		callback.call(false, {
+			"code": ERR_INVALID_VIEW_CONFIG,
+			"message": "INVALID_VIEW_CONFIG: 'capture_sync' must be 'exact_freeze' or 'best_effort'",
+			"data": {"code": "INVALID_VIEW_CONFIG"},
 		})
 		return
 
@@ -380,7 +507,15 @@ func capture_agent_frame(
 	var current_drawn: int = Engine.get_frames_drawn()
 	var target_size: Vector2i = _parse_config_target_size(capture_cfg)
 
-	_pending_captures.append({
+	var freeze_lock_id: String = ""
+	if norm_sync == "exact_freeze" and not already_frozen and _pause_arbiter != null and _pause_arbiter.has_method("acquire_freeze_lock"):
+		freeze_lock_id = "view_exact_%d" % _next_freeze_lock_id
+		_next_freeze_lock_id += 1
+		_pause_arbiter.call("acquire_freeze_lock", freeze_lock_id)
+
+	var req_sim_tick: int = _get_sim_tick()
+	var guarantee: String = "exact" if (norm_sync == "exact_freeze" or already_frozen) else "best_effort"
+	var entry: Dictionary = {
 		"callback": callback,
 		"quality": clamped_quality,
 		"config": capture_cfg,
@@ -388,8 +523,18 @@ func capture_agent_frame(
 		"target_width": target_size.x,
 		"target_height": target_size.y,
 		"min_frame": maxi(MIN_WARMUP_FRAMES, current_drawn + 1),
+		"target_post_draw": _post_draw_counter + 1,
 		"started_ms": Time.get_ticks_msec(),
-	})
+		"requested_sim_tick": req_sim_tick,
+		"sync_guarantee": guarantee,
+		"freeze_lock_id": freeze_lock_id,
+	}
+
+	var source: String = str(capture_cfg.get("view_source", "main"))
+	if source != "main" and _agent_render_entry.is_empty() and not (_stream_rd_in_flight and _stream_rd_source == source):
+		_arm_agent_detached_capture(entry, source, Time.get_ticks_msec())
+	else:
+		_pending_captures.append(entry)
 
 
 func poll() -> void:
@@ -401,6 +546,7 @@ func poll() -> void:
 		_fail_all_pending_headless()
 		return
 
+	_sync_scene_camera_inheritance()
 	_maybe_force_draw_when_unfocused(now_ms)
 	_poll_agent_render(now_ms)
 	_poll_pending_captures(now_ms)
@@ -409,7 +555,11 @@ func poll() -> void:
 
 func shutdown() -> void:
 	_shutting_down = true
+	if _post_draw_connected and RenderingServer.frame_post_draw.is_connected(_on_frame_post_draw):
+		RenderingServer.frame_post_draw.disconnect(_on_frame_post_draw)
+	_post_draw_connected = false
 	_agent_rd_generation += 1
+	_agent_main_rd_generation += 1
 	_stream_rd_generation += 1
 	_stream_config_generation += 1
 	_stream_enabled = false
@@ -417,10 +567,19 @@ func shutdown() -> void:
 	_next_stream_capture_ms_f = 0.0
 	_fps_actual = 0.0
 	_last_stream_sent_ms = 0
+	for entry: Dictionary in _pending_captures:
+		_release_entry_freeze_lock(entry)
 	_pending_captures.clear()
+	if not _agent_render_entry.is_empty():
+		_release_entry_freeze_lock(_agent_render_entry)
 	_agent_render_entry = {}
 	_agent_rd_in_flight = false
 	_agent_rd_started_ms = 0
+	if not _agent_main_rd_entry.is_empty():
+		_release_entry_freeze_lock(_agent_main_rd_entry)
+	_agent_main_rd_entry = {}
+	_agent_main_rd_in_flight = false
+	_agent_main_rd_started_ms = 0
 	_stream_rd_in_flight = false
 	_stream_rd_started_ms = 0
 	_stream_rd_source = ""
@@ -479,15 +638,62 @@ static func build_gav1_packet(
 	return buf.data_array
 
 
+static func build_gav2_packet(
+	req_id: int,
+	slot_index: int,
+	timestamp_ms: int,
+	physics_tick: int,
+	width: int,
+	height: int,
+	meta: Dictionary,
+	jpeg_bytes: PackedByteArray
+) -> PackedByteArray:
+	var meta_bytes: PackedByteArray = JSON.stringify(meta).to_utf8_buffer()
+	if meta_bytes.is_empty():
+		meta_bytes = "{}".to_utf8_buffer()
+
+	var buf: StreamPeerBuffer = StreamPeerBuffer.new()
+	buf.big_endian = false
+	buf.put_u8(GAV1_MAGIC_G)
+	buf.put_u8(GAV1_MAGIC_A)
+	buf.put_u8(GAV1_MAGIC_V)
+	buf.put_u8(GAV2_MAGIC_2)
+	buf.put_u32(req_id & 0xFFFFFFFF)
+	buf.put_u32(slot_index & 0xFFFFFFFF)
+	buf.put_u64(timestamp_ms)
+	buf.put_u64(physics_tick)
+	buf.put_u16(clampi(width, 0, 65535))
+	buf.put_u16(clampi(height, 0, 65535))
+	buf.put_u32(meta_bytes.size())
+	buf.put_data(meta_bytes)
+	buf.put_data(jpeg_bytes)
+	return buf.data_array
+
+
 static func _encode_job_worker(job: EncodeJob) -> void:
+	var t0_usec: int = Time.get_ticks_usec()
 	if job.image == null or job.image.is_empty():
 		job.error_code = ERR_INVALID_DATA
 		return
 
 	var img: Image = job.image
+	if job.swap_rb and img.get_format() == Image.FORMAT_RGBA8:
+		var swapped: PackedByteArray = img.get_data()
+		var nbytes: int = swapped.size()
+		var px: int = 0
+		while px + 3 < nbytes:
+			var r_val: int = swapped[px]
+			swapped[px] = swapped[px + 2]
+			swapped[px + 2] = r_val
+			px += 4
+		img = Image.create_from_data(img.get_width(), img.get_height(), false, Image.FORMAT_RGBA8, swapped)
+
 	if job.target_width > 0 and job.target_height > 0:
 		if img.get_width() != job.target_width or img.get_height() != job.target_height:
 			img.resize(job.target_width, job.target_height, Image.INTERPOLATE_BILINEAR)
+
+	if job.is_hdr_linear and (img.get_format() == Image.FORMAT_RGBAH or img.get_format() == Image.FORMAT_RGBAF):
+		img.linear_to_srgb()
 
 	if img.get_format() != Image.FORMAT_RGB8:
 		img.convert(Image.FORMAT_RGB8)
@@ -501,6 +707,7 @@ static func _encode_job_worker(job: EncodeJob) -> void:
 	job.width = img.get_width()
 	job.height = img.get_height()
 	job.result_buffer = encoded
+	job.encode_ms = float(Time.get_ticks_usec() - t0_usec) / 1000.0
 	job.error_code = OK
 	job.image = null
 
@@ -563,15 +770,34 @@ func _poll_agent_jobs() -> void:
 			if job.error_code == OK and not job.result_buffer.is_empty():
 				job.meta["width"] = job.width
 				job.meta["height"] = job.height
-				job.callback.call(true, {
+				var use_binary: bool = _ws_server != null and _ws_server.client_supports_binary_rpc()
+				var payload: Dictionary = {
 					"frame_id": job.frame_id,
 					"width": job.width,
 					"height": job.height,
 					"timestamp_ms": job.timestamp_ms,
+					"sim_tick": job.sim_tick,
+					"requested_sim_tick": job.requested_sim_tick,
+					"captured_sim_tick": job.captured_sim_tick,
+					"engine_physics_tick": job.physics_tick,
 					"physics_tick": job.physics_tick,
+					"render_frame": job.render_frame,
+					"sync_guarantee": job.sync_guarantee,
+					"sim_paused": job.sim_paused,
+					"paused": job.sim_paused,
+					"physics_interpolation_enabled": job.physics_interpolation_enabled,
+					"physics_interpolation_fraction": job.physics_interpolation_fraction,
 					"meta": job.meta,
-					"jpeg_base64": Marshalls.raw_to_base64(job.result_buffer),
-				})
+					"_timing": {
+						"encode_ms": snappedf(job.encode_ms, 0.1),
+						"readback_to_done_ms": snappedf(float(maxi(0, Time.get_ticks_msec() - job.created_ms)), 0.1),
+					},
+				}
+				if use_binary:
+					payload["jpeg_bytes"] = job.result_buffer
+				else:
+					payload["jpeg_base64"] = Marshalls.raw_to_base64(job.result_buffer)
+				job.callback.call(true, payload)
 			else:
 				job.callback.call(false, {
 					"code": ERR_CAPTURE_FAILED,
@@ -579,6 +805,79 @@ func _poll_agent_jobs() -> void:
 					"data": {"code": "CAPTURE_FAILED", "error": job.error_code},
 				})
 		idx -= 1
+
+
+func _on_frame_post_draw() -> void:
+	if _shutting_down or is_headless():
+		return
+	_post_draw_counter += 1
+	if _owner == null or not is_instance_valid(_owner):
+		return
+
+	# 1. Complete ready detached agent capture immediately after its render pass finishes.
+	if not _agent_render_entry.is_empty() and not _agent_rd_in_flight:
+		var source: String = str(_agent_render_entry.get("source", ""))
+		var vp: SubViewport = _get_subviewport_for_source(source)
+		if vp != null and is_instance_valid(vp):
+			var target_pd: int = int(_agent_render_entry.get("target_post_draw", _post_draw_counter))
+			if _post_draw_counter < target_pd:
+				vp.render_target_update_mode = SubViewport.UPDATE_ONCE
+			else:
+				var expected_size: Vector2i = _agent_render_entry["expected_size"] as Vector2i
+				var entry: Dictionary = _agent_render_entry
+				entry["capture_stamp"] = _build_capture_stamp(entry)
+				if not _try_start_rd_async_readback(vp, expected_size, true, entry):
+					var img: Image = _read_viewport_image(vp)
+					if img != null and not img.is_empty() and (
+						expected_size == Vector2i.ZERO or (img.get_width() == expected_size.x and img.get_height() == expected_size.y)
+					):
+						_agent_render_entry = {}
+						_restore_stream_viewport_after_agent(source)
+						_release_entry_freeze_lock(entry)
+						_finish_agent_capture_with_image(entry, img)
+
+	# 2. Complete ready main-viewport agent captures right after main viewport finished drawing.
+	if not _pending_captures.is_empty():
+		var root_vp: Viewport = _get_root_viewport()
+		if root_vp != null:
+			var i: int = 0
+			while i < _pending_captures.size():
+				var p_entry: Dictionary = _pending_captures[i]
+				var p_cfg: Dictionary = p_entry["config"] as Dictionary
+				if str(p_cfg.get("view_source", "main")) != "main":
+					i += 1
+					continue
+				var p_target_pd: int = int(p_entry.get("target_post_draw", _post_draw_counter))
+				if _post_draw_counter < p_target_pd or Engine.get_frames_drawn() < MIN_WARMUP_FRAMES:
+					i += 1
+					continue
+				if not _agent_main_rd_in_flight:
+					p_entry["pose"] = _read_camera_pose_for_config(p_cfg)
+					p_entry["capture_stamp"] = _build_capture_stamp(p_entry)
+					if _try_start_rd_async_readback_main(root_vp, p_entry):
+						_pending_captures.remove_at(i)
+						continue
+				var main_img: Image = _read_viewport_image(root_vp)
+				if main_img != null and not main_img.is_empty():
+					_pending_captures.remove_at(i)
+					p_entry["pose"] = _read_camera_pose_for_config(p_cfg)
+					p_entry["capture_stamp"] = _build_capture_stamp(p_entry)
+					p_entry["readback_mode"] = "sync_texture"
+					_release_entry_freeze_lock(p_entry)
+					_finish_agent_capture_with_image(p_entry, main_img)
+					continue
+				i += 1
+
+	# 3. Complete cadence-triggered detached SubViewport stream render right after draw.
+	if _stream_enabled and _stream_vp_armed and _stream_vp_render_pending and not _stream_rd_in_flight:
+		if _agent_render_entry.is_empty() and _stream_jobs.size() < MAX_STREAM_ENCODE_JOBS:
+			var svp: SubViewport = _get_subviewport_for_source(_stream_vp_source)
+			if svp != null and is_instance_valid(svp):
+				if _post_draw_counter < _stream_vp_target_post_draw:
+					svp.render_target_update_mode = SubViewport.UPDATE_ONCE
+					_stream_subviewport_renders += 1
+				else:
+					_complete_detached_stream_readback(svp, Time.get_ticks_msec())
 
 
 func _poll_agent_render(now_ms: int) -> void:
@@ -614,11 +913,12 @@ func _poll_agent_render(now_ms: int) -> void:
 		_fail_capture_entry(fail_entry, "CAPTURE_FAILED: Detached SubViewport became unavailable", minimized)
 		return
 
-	var ready_to_read: bool = drawn_frames >= min_frame or (
+	var ready_to_read: bool = (
 		minimized and drawn_frames >= MIN_WARMUP_FRAMES and (now_ms - armed_ms) >= MINIMIZED_READBACK_DELAY_MS
-	)
+	) or (not _post_draw_connected and drawn_frames >= min_frame)
 	if ready_to_read:
 		var entry: Dictionary = _agent_render_entry
+		entry["capture_stamp"] = _build_capture_stamp(entry)
 		if _try_start_rd_async_readback(vp, expected_size, true, entry):
 			return
 		var img: Image = _read_viewport_image(vp)
@@ -627,6 +927,7 @@ func _poll_agent_render(now_ms: int) -> void:
 		):
 			_agent_render_entry = {}
 			_restore_stream_viewport_after_agent(source)
+			_release_entry_freeze_lock(entry)
 			_finish_agent_capture_with_image(entry, img)
 			return
 
@@ -638,6 +939,16 @@ func _poll_agent_render(now_ms: int) -> void:
 
 
 func _poll_pending_captures(now_ms: int) -> void:
+	if _agent_main_rd_in_flight:
+		var main_started_ms: int = int(_agent_main_rd_entry.get("started_ms", _agent_main_rd_started_ms))
+		if (now_ms - _agent_main_rd_started_ms) >= CAPTURE_TIMEOUT_MS or (now_ms - main_started_ms) >= CAPTURE_TIMEOUT_MS:
+			_agent_main_rd_generation += 1
+			_agent_main_rd_in_flight = false
+			_agent_main_rd_started_ms = 0
+			var timed_out_main: Dictionary = _agent_main_rd_entry
+			_agent_main_rd_entry = {}
+			_fail_capture_entry(timed_out_main, "CAPTURE_FAILED: Timed out waiting for main async readback", _is_window_minimized())
+
 	if _pending_captures.is_empty():
 		return
 
@@ -653,16 +964,25 @@ func _poll_pending_captures(now_ms: int) -> void:
 
 		if source == "main":
 			var min_frame: int = int(entry["min_frame"])
-			var ready_to_try: bool = drawn_frames >= min_frame or (
+			var ready_to_try: bool = (
 				minimized and drawn_frames >= MIN_WARMUP_FRAMES and elapsed_ms >= MINIMIZED_READBACK_DELAY_MS
-			)
+			) or (not _post_draw_connected and drawn_frames >= min_frame)
 			if ready_to_try:
 				var root_vp: Viewport = _get_root_viewport()
 				if root_vp != null:
+					if not _agent_main_rd_in_flight:
+						entry["pose"] = _read_camera_pose_for_config(cfg)
+						entry["capture_stamp"] = _build_capture_stamp(entry)
+						if _try_start_rd_async_readback_main(root_vp, entry):
+							_pending_captures.remove_at(i)
+							continue
 					var main_img: Image = _read_viewport_image(root_vp)
 					if main_img != null and not main_img.is_empty():
 						_pending_captures.remove_at(i)
 						entry["pose"] = _read_camera_pose_for_config(cfg)
+						entry["capture_stamp"] = _build_capture_stamp(entry)
+						entry["readback_mode"] = "sync_texture"
+						_release_entry_freeze_lock(entry)
 						_finish_agent_capture_with_image(entry, main_img)
 						continue
 		else:
@@ -724,6 +1044,7 @@ func _arm_agent_detached_capture(entry: Dictionary, source: String, now_ms: int)
 	entry["expected_size"] = target_size
 	entry["armed_ms"] = now_ms
 	entry["min_frame"] = maxi(MIN_WARMUP_FRAMES, Engine.get_frames_drawn() + warmup)
+	entry["target_post_draw"] = _post_draw_counter + warmup
 	entry["pose"] = _read_camera_pose_for_config(cfg)
 	entry["target_width"] = target_size.x
 	entry["target_height"] = target_size.y
@@ -831,32 +1152,49 @@ func _poll_stream_trigger(now_ms: int) -> void:
 		_disarm_stream_viewport()
 		return
 
-	# Keep detached camera pose synced to moving targets while continuous UPDATE_ALWAYS is active.
+	var current_drawn: int = Engine.get_frames_drawn()
+	var minimized: bool = _is_window_minimized()
+
+	if _stream_vp_render_pending:
+		var fallback_ready: bool = (
+			minimized and current_drawn >= MIN_WARMUP_FRAMES and (now_ms - _stream_vp_armed_ms) >= MINIMIZED_READBACK_DELAY_MS
+		) or (not _post_draw_connected and current_drawn >= _stream_vp_wait_frame)
+		if fallback_ready:
+			_complete_detached_stream_readback(vp, now_ms)
+		elif (now_ms - _stream_vp_armed_ms) >= CAPTURE_TIMEOUT_MS:
+			_stream_vp_render_pending = false
+		return
+
+	if not _is_stream_cadence_due(now_ms):
+		return
+
+	# Cadence is due: sync detached camera pose and trigger exactly one SubViewport render.
 	if source == "detached_3d":
 		_apply_camera_3d_config(cfg, false)
 	else:
 		_apply_camera_2d_config(cfg)
 
-	var current_drawn: int = Engine.get_frames_drawn()
-	var minimized: bool = _is_window_minimized()
-	var ready_to_read: bool = current_drawn >= _stream_vp_wait_frame or (
-		minimized and current_drawn >= MIN_WARMUP_FRAMES and (now_ms - _stream_vp_armed_ms) >= MINIMIZED_READBACK_DELAY_MS
-	)
-	if not ready_to_read:
-		return
-	if not _is_stream_cadence_due(now_ms):
-		return
-	if current_drawn == _last_stream_drawn_frame and not minimized:
-		return
+	vp.render_target_update_mode = SubViewport.UPDATE_ONCE
+	_stream_subviewport_renders += 1
+	_stream_vp_render_pending = true
+	_stream_vp_target_post_draw = _post_draw_counter + 1
+	_stream_vp_wait_frame = maxi(MIN_WARMUP_FRAMES, current_drawn + 1)
+	_stream_vp_armed_ms = now_ms
+	_stream_vp_config = cfg.duplicate(true)
+	_stream_vp_pose = _read_camera_pose_for_config(cfg)
 
-	var live_pose: Dictionary = _read_camera_pose_for_config(cfg)
-	var live_cfg: Dictionary = cfg.duplicate(true)
+
+func _complete_detached_stream_readback(vp: SubViewport, now_ms: int) -> void:
+	_stream_vp_render_pending = false
+	var current_drawn: int = Engine.get_frames_drawn()
+	var live_cfg: Dictionary = _stream_vp_config if not _stream_vp_config.is_empty() else _get_effective_stream_config_ref().duplicate(true)
+	var live_pose: Dictionary = _stream_vp_pose if not _stream_vp_pose.is_empty() else _read_camera_pose_for_config(live_cfg)
 	if _try_start_rd_async_readback(
 		vp,
 		_stream_vp_size,
 		false,
 		{},
-		source,
+		_stream_vp_source,
 		live_cfg,
 		live_pose,
 		_stream_vp_generation,
@@ -902,10 +1240,13 @@ func _arm_stream_viewport(cfg: Dictionary, source: String, now_ms: int) -> void:
 	else:
 		_apply_camera_2d_config(cfg)
 
-	# Keep SubViewport continuously updating while live stream is active so frames have zero arming stall.
-	vp.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	# Cadence-driven UPDATE_ONCE avoids rendering SubViewport on every uncapped game frame.
+	vp.render_target_update_mode = SubViewport.UPDATE_ONCE
+	_stream_subviewport_renders += 1
 	var warmup: int = 2 if (created or size_changed) else 1
 	_stream_vp_armed = true
+	_stream_vp_render_pending = true
+	_stream_vp_target_post_draw = _post_draw_counter + warmup
 	_stream_vp_source = source
 	_stream_vp_size = target_size
 	_stream_vp_wait_frame = maxi(MIN_WARMUP_FRAMES, Engine.get_frames_drawn() + warmup)
@@ -917,6 +1258,8 @@ func _arm_stream_viewport(cfg: Dictionary, source: String, now_ms: int) -> void:
 
 func _disarm_stream_viewport() -> void:
 	_stream_vp_armed = false
+	_stream_vp_render_pending = false
+	_stream_vp_target_post_draw = 0
 	_stream_vp_source = ""
 	_stream_vp_size = Vector2i.ZERO
 	_stream_vp_wait_frame = 0
@@ -956,6 +1299,7 @@ func _finish_agent_capture_with_image(entry: Dictionary, img: Image) -> void:
 	var cb: Callable = entry["callback"] as Callable
 	var cfg: Dictionary = entry["config"] as Dictionary
 	var pose: Dictionary = entry.get("pose", {}) as Dictionary
+	var stamp: Dictionary = entry.get("capture_stamp", {}) as Dictionary
 	var job: EncodeJob = _create_encode_job(
 		img,
 		float(entry["quality"]),
@@ -964,13 +1308,18 @@ func _finish_agent_capture_with_image(entry: Dictionary, img: Image) -> void:
 		cfg,
 		pose,
 		0,
-		cb
+		cb,
+		stamp,
+		bool(entry.get("swap_rb", false)),
+		bool(entry.get("is_hdr_linear", false)),
+		str(entry.get("readback_mode", "sync_texture"))
 	)
 	if job != null:
 		_agent_jobs.append(job)
 
 
 func _fail_capture_entry(entry: Dictionary, message: String, minimized: bool) -> void:
+	_release_entry_freeze_lock(entry)
 	var fail_cb: Callable = entry.get("callback", Callable()) as Callable
 	if fail_cb.is_valid():
 		fail_cb.call(false, {
@@ -988,7 +1337,11 @@ func _create_encode_job(
 	cfg: Dictionary,
 	pose: Dictionary,
 	config_generation: int,
-	callback: Callable
+	callback: Callable,
+	capture_stamp: Dictionary = {},
+	swap_rb: bool = false,
+	is_hdr_linear: bool = false,
+	readback_mode: String = "sync_texture"
 ) -> EncodeJob:
 	_frame_id_counter = (_frame_id_counter + 1) & 0xFFFFFFFF
 	var job: EncodeJob = EncodeJob.new()
@@ -997,11 +1350,26 @@ func _create_encode_job(
 	job.target_width = target_width
 	job.target_height = target_height
 	job.frame_id = _frame_id_counter
-	job.timestamp_ms = SessionDiscovery.now_ms()
-	job.physics_tick = Engine.get_physics_frames()
+	job.created_ms = Time.get_ticks_msec()
+	var cur_sim: int = _get_sim_tick()
+	var cur_eng: int = Engine.get_physics_frames()
+	var cur_paused: bool = _is_tree_paused()
+	job.timestamp_ms = int(capture_stamp.get("timestamp_ms", SessionDiscovery.now_ms()))
+	job.physics_tick = int(capture_stamp.get("engine_physics_tick", cur_eng))
+	job.sim_tick = int(capture_stamp.get("sim_tick", cur_sim))
+	job.requested_sim_tick = int(capture_stamp.get("requested_sim_tick", job.sim_tick))
+	job.captured_sim_tick = int(capture_stamp.get("captured_sim_tick", job.sim_tick))
+	job.render_frame = int(capture_stamp.get("render_frame", Engine.get_frames_drawn()))
+	job.sync_guarantee = str(capture_stamp.get("sync_guarantee", "best_effort"))
+	job.sim_paused = bool(capture_stamp.get("sim_paused", cur_paused))
+	job.physics_interpolation_enabled = bool(capture_stamp.get("physics_interpolation_enabled", _is_physics_interpolation_enabled()))
+	job.physics_interpolation_fraction = float(capture_stamp.get("physics_interpolation_fraction", Engine.get_physics_interpolation_fraction()))
 	job.config_generation = config_generation
+	job.swap_rb = swap_rb
+	job.is_hdr_linear = is_hdr_linear
+	job.readback_mode = readback_mode
 	job.callback = callback
-	job.meta = _build_meta(img.get_width(), img.get_height(), cfg, pose)
+	job.meta = _build_meta(img.get_width(), img.get_height(), cfg, pose, job)
 
 	var task_id: int = WorkerThreadPool.add_task(
 		_encode_job_worker.bind(job),
@@ -1019,6 +1387,67 @@ func _create_encode_job(
 
 	job.task_id = task_id
 	return job
+
+
+func _try_start_rd_async_readback_main(vp: Viewport, entry: Dictionary) -> bool:
+	var rd: RenderingDevice = RenderingServer.get_rendering_device()
+	if rd == null:
+		return false
+	var tex_rid: RID = RenderingServer.viewport_get_texture(vp.get_viewport_rid())
+	if not tex_rid.is_valid():
+		return false
+	var rd_tex: RID = RenderingServer.texture_get_rd_texture(tex_rid)
+	if not rd_tex.is_valid():
+		return false
+	var rd_fmt: RDTextureFormat = rd.texture_get_format(rd_tex)
+	if rd_fmt == null:
+		return false
+	var img_fmt: Image.Format = _map_rd_format_to_image_format(rd_fmt.format)
+	if img_fmt == Image.FORMAT_MAX:
+		return false
+	var width: int = int(rd_fmt.width)
+	var height: int = int(rd_fmt.height)
+	var bytes_per_pixel: int = _bytes_per_pixel(img_fmt)
+	if bytes_per_pixel <= 0 or width <= 0 or height <= 0:
+		return false
+	var expected_bytes: int = width * height * bytes_per_pixel
+	var is_bgra: bool = _is_rd_format_bgra(rd_fmt.format)
+	var is_hdr: bool = _is_rd_format_hdr_linear(rd_fmt.format)
+
+	var req_gen: int = _agent_main_rd_generation
+	_agent_main_rd_in_flight = true
+	_agent_main_rd_started_ms = Time.get_ticks_msec()
+	_agent_main_rd_entry = entry
+	entry["swap_rb"] = is_bgra
+	entry["is_hdr_linear"] = is_hdr
+	entry["readback_mode"] = "rd_async"
+
+	var err_m: Error = rd.texture_get_data_async(
+		rd_tex,
+		0,
+		func(raw_data: PackedByteArray) -> void:
+			if _shutting_down or req_gen != _agent_main_rd_generation:
+				return
+			_agent_main_rd_in_flight = false
+			_agent_main_rd_started_ms = 0
+			_agent_main_rd_entry = {}
+			_release_entry_freeze_lock(entry)
+			if raw_data.size() != expected_bytes:
+				_fail_capture_entry(entry, "CAPTURE_FAILED: Main async readback size mismatch", _is_window_minimized())
+				return
+			var img_m: Image = Image.create_from_data(width, height, false, img_fmt, raw_data)
+			if img_m == null or img_m.is_empty():
+				_fail_capture_entry(entry, "CAPTURE_FAILED: Main async readback produced empty image", _is_window_minimized())
+				return
+			_finish_agent_capture_with_image(entry, img_m)
+	)
+	if err_m != OK:
+		_agent_main_rd_in_flight = false
+		_agent_main_rd_started_ms = 0
+		_agent_main_rd_entry = {}
+		entry["readback_mode"] = "sync_texture"
+		return false
+	return true
 
 
 func _try_start_rd_async_readback(
@@ -1056,12 +1485,17 @@ func _try_start_rd_async_readback(
 	if bytes_per_pixel <= 0:
 		return false
 	var expected_bytes: int = width * height * bytes_per_pixel
+	var is_bgra: bool = _is_rd_format_bgra(rd_fmt.format)
+	var is_hdr: bool = _is_rd_format_hdr_linear(rd_fmt.format)
 
 	if is_agent:
 		var req_agent_gen: int = _agent_rd_generation
 		_agent_rd_in_flight = true
 		_agent_rd_started_ms = Time.get_ticks_msec()
 		var agent_source: String = str(agent_entry.get("source", ""))
+		agent_entry["swap_rb"] = is_bgra
+		agent_entry["is_hdr_linear"] = is_hdr
+		agent_entry["readback_mode"] = "rd_async"
 		var err_a: Error = rd.texture_get_data_async(
 			rd_tex,
 			0,
@@ -1072,6 +1506,7 @@ func _try_start_rd_async_readback(
 				_agent_rd_started_ms = 0
 				_agent_render_entry = {}
 				_restore_stream_viewport_after_agent(agent_source)
+				_release_entry_freeze_lock(agent_entry)
 				if raw_data.size() != expected_bytes:
 					_fail_capture_entry(agent_entry, "CAPTURE_FAILED: Async readback size mismatch", _is_window_minimized())
 					return
@@ -1084,6 +1519,7 @@ func _try_start_rd_async_readback(
 		if err_a != OK:
 			_agent_rd_in_flight = false
 			_agent_rd_started_ms = 0
+			agent_entry["readback_mode"] = "sync_texture"
 			return false
 		return true
 
@@ -1101,6 +1537,7 @@ func _try_start_rd_async_readback(
 			armed_size = _resolve_main_stream_target_size(armed_cfg, width, height)
 		else:
 			armed_size = _stream_vp_size
+	var stream_stamp: Dictionary = _build_capture_stamp({"sync_guarantee": "best_effort"})
 	var err_s: Error = rd.texture_get_data_async(
 		rd_tex,
 		0,
@@ -1125,7 +1562,11 @@ func _try_start_rd_async_readback(
 				armed_cfg,
 				armed_pose,
 				armed_gen,
-				Callable()
+				Callable(),
+				stream_stamp,
+				is_bgra,
+				is_hdr,
+				"rd_async"
 			)
 			if job_s != null:
 				_stream_jobs.append(job_s)
@@ -1142,6 +1583,8 @@ static func _map_rd_format_to_image_format(rd_format: RenderingDevice.DataFormat
 	match rd_format:
 		RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM, RenderingDevice.DATA_FORMAT_R8G8B8A8_SRGB:
 			return Image.FORMAT_RGBA8
+		RenderingDevice.DATA_FORMAT_B8G8R8A8_UNORM, RenderingDevice.DATA_FORMAT_B8G8R8A8_SRGB:
+			return Image.FORMAT_RGBA8
 		RenderingDevice.DATA_FORMAT_R8G8B8_UNORM, RenderingDevice.DATA_FORMAT_R8G8B8_SRGB:
 			return Image.FORMAT_RGB8
 		RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT:
@@ -1150,6 +1593,14 @@ static func _map_rd_format_to_image_format(rd_format: RenderingDevice.DataFormat
 			return Image.FORMAT_RGBAF
 		_:
 			return Image.FORMAT_MAX
+
+
+static func _is_rd_format_bgra(rd_format: RenderingDevice.DataFormat) -> bool:
+	return rd_format == RenderingDevice.DATA_FORMAT_B8G8R8A8_UNORM or rd_format == RenderingDevice.DATA_FORMAT_B8G8R8A8_SRGB
+
+
+static func _is_rd_format_hdr_linear(rd_format: RenderingDevice.DataFormat) -> bool:
+	return rd_format == RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT or rd_format == RenderingDevice.DATA_FORMAT_R32G32B32A32_SFLOAT
 
 
 static func _bytes_per_pixel(img_format: Image.Format) -> int:
@@ -1204,6 +1655,27 @@ func _get_main_camera_3d() -> Camera3D:
 	if root_vp == null:
 		return null
 	return root_vp.get_camera_3d()
+
+
+func _sync_scene_camera_inheritance() -> void:
+	if _owner == null or not is_instance_valid(_owner):
+		return
+	var tree: SceneTree = _owner.get_tree()
+	if tree == null or tree.current_scene == null or not is_instance_valid(tree.current_scene):
+		return
+	var cur_id: int = tree.current_scene.get_instance_id()
+	if cur_id != 0 and cur_id != _last_scene_instance_id:
+		_last_scene_instance_id = cur_id
+		refresh_main_camera_inheritance()
+
+
+func refresh_main_camera_inheritance() -> void:
+	_capture_main_camera_inheritance()
+	if _camera_3d != null and is_instance_valid(_camera_3d):
+		_camera_3d.environment = _inherited_environment
+		_camera_3d.attributes = _inherited_attributes
+		if _has_inherited_cull_mask:
+			_camera_3d.cull_mask = _inherited_cull_mask
 
 
 func _capture_main_camera_inheritance() -> void:
@@ -1312,6 +1784,7 @@ func _apply_camera_3d_config(cfg: Dictionary, reset_inherited: bool) -> void:
 	if _camera_3d == null or not is_instance_valid(_camera_3d):
 		return
 
+	_sync_scene_camera_inheritance()
 	if reset_inherited:
 		_capture_main_camera_inheritance()
 		_camera_3d.environment = _inherited_environment
@@ -1339,6 +1812,8 @@ func _apply_camera_3d_config(cfg: Dictionary, reset_inherited: bool) -> void:
 	var cam_mode: String = str(cfg.get("camera_mode", "orbit_3d"))
 	var offset_vec: Vector3 = _to_vector3(cfg.get("offset", null), Vector3.ZERO)
 	_last_auto_frame_bounds = {}
+	_last_occlusion_status = {}
+	_last_target_bone = ""
 
 	if cam_mode == "free_3d":
 		var pos_val: Variant = cfg.get("position", null)
@@ -1353,26 +1828,56 @@ func _apply_camera_3d_config(cfg: Dictionary, reset_inherited: bool) -> void:
 		var look_val: Variant = cfg.get("look_at", null)
 		var rot_val: Variant = cfg.get("rotation_deg", null)
 		if look_val != null:
-			_safe_look_at(_camera_3d, _to_vector3(look_val, Vector3.ZERO) + offset_vec, 0.0)
+			var look_target: Vector3 = _to_vector3(look_val, Vector3.ZERO) + offset_vec
+			_safe_look_at(_camera_3d, look_target, 0.0)
+			_last_occlusion_status = _check_camera_occlusion_3d(look_target, _camera_3d.global_position, [])
+			_last_occlusion_status["adjusted"] = false
+			_last_occlusion_status["mode"] = str(cfg.get("avoid_occlusion", "off"))
 		elif rot_val != null:
 			_camera_3d.global_rotation_degrees = _to_vector3(rot_val, _camera_3d.global_rotation_degrees)
 	else:
 		var target_node: Node3D = _resolve_node_3d(cfg.get("target_path", null))
 		var target_anchor: Vector3 = Vector3.ZERO
+		var bone_resolved: bool = false
+		var raw_bone: Variant = cfg.get("target_bone", null)
+		var bone_name: String = (raw_bone as String).strip_edges() if (raw_bone is String) else ""
 		if target_node != null:
-			target_anchor = target_node.global_position
+			if not bone_name.is_empty():
+				var bone_res: Dictionary = _resolve_bone_world_position(target_node, bone_name)
+				if bool(bone_res.get("found", false)):
+					target_anchor = bone_res["position"] as Vector3
+					bone_resolved = true
+					_last_target_bone = bone_name
+				else:
+					target_anchor = target_node.global_position
+			else:
+				target_anchor = target_node.global_position
 		elif cfg.get("target_pos", null) != null:
 			target_anchor = _to_vector3(cfg.get("target_pos", null), Vector3.ZERO)
 		var target_world: Vector3 = target_anchor + offset_vec
 
 		var yaw_deg: float = float(cfg.get("yaw_deg", 180.0))
-		if bool(cfg.get("follow_target_yaw", false)) and target_node != null:
-			yaw_deg += rad_to_deg(target_node.global_rotation.y)
+		var forward_axis: String = str(cfg.get("forward_axis", "-z"))
+		var yaw_source: Node3D = _resolve_node_3d(cfg.get("yaw_source_path", null))
+		if yaw_source == null:
+			yaw_source = target_node
+		if forward_axis == "velocity":
+			var vel_yaw: Dictionary = _compute_velocity_yaw_deg(yaw_source)
+			if bool(vel_yaw.get("valid", false)):
+				yaw_deg += float(vel_yaw["yaw_deg"])
+		else:
+			yaw_deg += _forward_axis_yaw_offset_deg(forward_axis)
+			var use_source_yaw: bool = bool(cfg.get("follow_target_yaw", false)) or (cfg.get("yaw_source_path", null) != null)
+			if use_source_yaw and yaw_source != null:
+				yaw_deg += rad_to_deg(yaw_source.global_rotation.y)
+		yaw_deg += float(cfg.get("forward_yaw_offset_deg", 0.0))
+
 		var pitch_deg: float = clampf(float(cfg.get("pitch_deg", 10.0)), -90.0, 90.0)
 		var distance: float = maxf(0.1, float(cfg.get("distance", 6.0)))
 
-		if bool(cfg.get("auto_frame", false)) and target_node != null:
-			var bounds_res: Dictionary = _compute_node_3d_visual_bounds(target_node)
+		if bool(cfg.get("auto_frame", false)) and target_node != null and not bone_resolved:
+			var exclude_particles: bool = bool(cfg.get("exclude_particles", true))
+			var bounds_res: Dictionary = _compute_node_3d_visual_bounds(target_node, exclude_particles)
 			if bool(bounds_res.get("valid", false)):
 				var bounds_aabb: AABB = bounds_res["aabb"] as AABB
 				var bounds_center: Vector3 = bounds_aabb.get_center()
@@ -1381,32 +1886,115 @@ func _apply_camera_3d_config(cfg: Dictionary, reset_inherited: bool) -> void:
 				target_world = bounds_center + offset_vec
 				var vp_size: Vector2i = _sub_viewport_3d.size if (_sub_viewport_3d != null and is_instance_valid(_sub_viewport_3d)) else _resolve_detached_size(cfg)
 				var aspect: float = maxf(0.2, float(vp_size.x) / maxf(1.0, float(vp_size.y)))
+				var cam_dir: Vector3 = _orbit_direction(yaw_deg, pitch_deg)
+				var cam_x: Vector3 = Vector3.UP.cross(cam_dir)
+				if cam_x.length_squared() < 0.0001:
+					cam_x = Vector3.RIGHT
+				else:
+					cam_x = cam_x.normalized()
+				var cam_y: Vector3 = cam_dir.cross(cam_x).normalized()
 				if proj == "orthogonal":
-					_camera_3d.size = maxf(0.5, radius * 2.0 * margin)
+					var max_cx: float = 0.25
+					var max_cy: float = 0.25
+					for c_i: int in range(8):
+						var rel_c: Vector3 = bounds_aabb.get_endpoint(c_i) - bounds_center
+						max_cx = maxf(max_cx, absf(rel_c.dot(cam_x)))
+						max_cy = maxf(max_cy, absf(rel_c.dot(cam_y)))
+					_camera_3d.size = maxf(0.5, maxf(max_cy * 2.0, (max_cx * 2.0) / aspect) * margin)
 					distance = maxf(distance, radius * 2.5 + 1.0)
 				else:
-					var half_v: float = deg_to_rad(_camera_3d.fov * 0.5)
-					var half_h: float = atan(tan(half_v) * aspect)
-					var min_half: float = maxf(0.08, minf(half_v, half_h))
-					distance = maxf(0.2, (radius / sin(min_half)) * margin)
+					var tan_v: float = maxf(0.08, tan(deg_to_rad(_camera_3d.fov * 0.5)))
+					var tan_h: float = maxf(0.08, tan_v * aspect)
+					var req_dist: float = 0.2
+					for c_i: int in range(8):
+						var rel_c: Vector3 = bounds_aabb.get_endpoint(c_i) - bounds_center
+						var cx: float = absf(rel_c.dot(cam_x))
+						var cy: float = absf(rel_c.dot(cam_y))
+						var cz: float = rel_c.dot(cam_dir)
+						var needed: float = cz + maxf(cy / tan_v, cx / tan_h) * margin
+						req_dist = maxf(req_dist, needed)
+					distance = maxf(0.2, req_dist)
 				_last_auto_frame_bounds = {
 					"center": [bounds_center.x, bounds_center.y, bounds_center.z],
 					"size": [bounds_aabb.size.x, bounds_aabb.size.y, bounds_aabb.size.z],
 					"radius": radius,
 					"distance": distance,
 					"margin": margin,
+					"bounds_truncated": bool(bounds_res.get("truncated", false)),
+					"visited_nodes": int(bounds_res.get("visited_nodes", 0)),
 				}
 
-		var yaw_rad: float = deg_to_rad(yaw_deg)
-		var pitch_rad: float = deg_to_rad(pitch_deg)
-		var cos_pitch: float = cos(pitch_rad)
-		var rel: Vector3 = Vector3(
-			sin(yaw_rad) * cos_pitch,
-			sin(pitch_rad),
-			cos(yaw_rad) * cos_pitch
-		) * distance
-		_camera_3d.global_position = target_world + rel
-		_safe_look_at(_camera_3d, target_world, yaw_rad)
+		var exclude_rids: Array[RID] = _collect_target_collision_rids_3d(target_node)
+		var avoid_mode: String = str(cfg.get("avoid_occlusion", "off"))
+		var final_yaw_deg: float = yaw_deg
+		var final_pitch_deg: float = pitch_deg
+		var final_pos: Vector3 = target_world + _orbit_direction(final_yaw_deg, final_pitch_deg) * distance
+		var occ: Dictionary = _check_camera_occlusion_3d(target_world, final_pos, exclude_rids)
+		occ["adjusted"] = false
+		occ["mode"] = avoid_mode
+
+		if bool(occ.get("occluded", false)):
+			var orig_occluder: Variant = occ.get("occluder_path", null)
+			var orig_hit_pos: Vector3 = occ.get("_hit_position", final_pos) as Vector3
+			if avoid_mode == "reposition":
+				var candidates: Array = [
+					[0.0, 25.0],
+					[35.0, 10.0],
+					[-35.0, 10.0],
+					[90.0, 10.0],
+					[-90.0, 10.0],
+					[0.0, 55.0],
+					[135.0, 15.0],
+					[-135.0, 15.0],
+					[180.0, 15.0],
+				]
+				var found_clear: bool = false
+				for cand: Variant in candidates:
+					var c_arr: Array = cand as Array
+					var c_yaw: float = yaw_deg + float(c_arr[0])
+					var c_pitch: float = clampf(pitch_deg + float(c_arr[1]), -85.0, 88.0)
+					var c_pos: Vector3 = target_world + _orbit_direction(c_yaw, c_pitch) * distance
+					var c_occ: Dictionary = _check_camera_occlusion_3d(target_world, c_pos, exclude_rids)
+					if not bool(c_occ.get("occluded", false)):
+						final_yaw_deg = c_yaw
+						final_pitch_deg = c_pitch
+						final_pos = c_pos
+						occ = c_occ
+						occ["adjusted"] = true
+						occ["adjusted_strategy"] = "reposition"
+						occ["adjusted_from_preset"] = cfg.get("preset", null)
+						occ["original_occluder_path"] = orig_occluder
+						occ["final_yaw_deg"] = final_yaw_deg
+						occ["final_pitch_deg"] = final_pitch_deg
+						occ["mode"] = avoid_mode
+						found_clear = true
+						break
+				if not found_clear:
+					var pull_dir: Vector3 = orig_hit_pos - target_world
+					var pull_len: float = pull_dir.length()
+					if pull_len > 0.05:
+						final_pos = target_world + pull_dir.normalized() * maxf(0.35, pull_len * 0.85)
+					occ = _check_camera_occlusion_3d(target_world, final_pos, exclude_rids)
+					occ["adjusted"] = true
+					occ["adjusted_strategy"] = "pull_in_fallback"
+					occ["adjusted_from_preset"] = cfg.get("preset", null)
+					occ["original_occluder_path"] = orig_occluder
+					occ["mode"] = avoid_mode
+			elif avoid_mode == "pull_in":
+				var pull_vec: Vector3 = orig_hit_pos - target_world
+				var hit_len: float = pull_vec.length()
+				if hit_len > 0.05:
+					final_pos = target_world + pull_vec.normalized() * maxf(0.35, hit_len * 0.85)
+				occ = _check_camera_occlusion_3d(target_world, final_pos, exclude_rids)
+				occ["adjusted"] = true
+				occ["adjusted_strategy"] = "pull_in"
+				occ["original_occluder_path"] = orig_occluder
+				occ["mode"] = avoid_mode
+
+		occ.erase("_hit_position")
+		_last_occlusion_status = occ
+		_camera_3d.global_position = final_pos
+		_safe_look_at(_camera_3d, target_world, deg_to_rad(final_yaw_deg))
 
 	_camera_3d.make_current()
 
@@ -1415,14 +2003,22 @@ func _apply_camera_2d_config(cfg: Dictionary) -> void:
 	if _camera_2d == null or not is_instance_valid(_camera_2d):
 		return
 
+	_last_auto_frame_bounds = {}
+	_last_occlusion_status = {}
+	_last_target_bone = ""
+
 	var cam_mode: String = str(cfg.get("camera_mode", "free_2d"))
 	var offset_vec: Vector2 = _to_vector2(cfg.get("offset", null), Vector2.ZERO)
+	var target_node_raw: Node = _resolve_node(cfg.get("target_path", null))
+	var zoom_vec: Vector2 = _to_zoom_vector(cfg.get("zoom", 1.0))
 
 	if cam_mode == "follow_2d":
-		var target_node: Node2D = _resolve_node_2d(cfg.get("target_path", null))
+		var target_node: Node2D = target_node_raw as Node2D if (target_node_raw is Node2D) else null
 		var anchor: Vector2 = Vector2.ZERO
 		if target_node != null:
 			anchor = target_node.global_position
+		elif target_node_raw is Control:
+			anchor = (target_node_raw as Control).get_global_rect().get_center()
 		elif cfg.get("target_pos", null) != null:
 			anchor = _to_vector2(cfg.get("target_pos", null), Vector2.ZERO)
 		elif cfg.get("position", null) != null:
@@ -1440,7 +2036,27 @@ func _apply_camera_2d_config(cfg: Dictionary) -> void:
 			if main_cam2d != null:
 				_camera_2d.global_position = main_cam2d.global_position + offset_vec
 
-	var zoom_vec: Vector2 = _to_zoom_vector(cfg.get("zoom", 1.0))
+	if bool(cfg.get("auto_frame", false)) and target_node_raw != null:
+		var b2d: Dictionary = _compute_node_2d_visual_bounds(target_node_raw)
+		if bool(b2d.get("valid", false)):
+			var rect: Rect2 = b2d["rect"] as Rect2
+			var center2: Vector2 = rect.get_center()
+			var margin2: float = clampf(float(cfg.get("auto_frame_margin", 1.35)), 1.05, 3.0)
+			var vp2_size: Vector2i = _sub_viewport_2d.size if (_sub_viewport_2d != null and is_instance_valid(_sub_viewport_2d)) else _resolve_detached_size(cfg)
+			var zx: float = float(vp2_size.x) / maxf(1.0, rect.size.x * margin2)
+			var zy: float = float(vp2_size.y) / maxf(1.0, rect.size.y * margin2)
+			var z_fit: float = clampf(minf(zx, zy), 0.05, 10.0)
+			zoom_vec = Vector2(z_fit, z_fit)
+			_camera_2d.global_position = center2 + offset_vec
+			_last_auto_frame_bounds = {
+				"center": [center2.x, center2.y],
+				"size": [rect.size.x, rect.size.y],
+				"zoom": z_fit,
+				"margin": margin2,
+				"bounds_truncated": bool(b2d.get("truncated", false)),
+				"visited_nodes": int(b2d.get("visited_nodes", 0)),
+			}
+
 	_camera_2d.zoom = zoom_vec
 
 	var rot_val: Variant = cfg.get("rotation_deg", null)
@@ -1455,6 +2071,127 @@ func _apply_camera_2d_config(cfg: Dictionary) -> void:
 	_camera_2d.enabled = true
 	_camera_2d.ignore_rotation = false
 	_camera_2d.make_current()
+
+
+static func _orbit_direction(yaw_deg: float, pitch_deg: float) -> Vector3:
+	var yaw_rad: float = deg_to_rad(yaw_deg)
+	var pitch_rad: float = deg_to_rad(pitch_deg)
+	var cos_pitch: float = cos(pitch_rad)
+	return Vector3(
+		sin(yaw_rad) * cos_pitch,
+		sin(pitch_rad),
+		cos(yaw_rad) * cos_pitch
+	)
+
+
+static func _forward_axis_yaw_offset_deg(axis: String) -> float:
+	match axis:
+		"+z":
+			return 180.0
+		"+x":
+			return -90.0
+		"-x":
+			return 90.0
+		_:
+			return 0.0
+
+
+static func _compute_velocity_yaw_deg(node: Node3D) -> Dictionary:
+	if node == null or not is_instance_valid(node):
+		return {"valid": false, "yaw_deg": 0.0}
+	var vel: Vector3 = Vector3.ZERO
+	if node is CharacterBody3D:
+		vel = (node as CharacterBody3D).velocity
+	elif node is RigidBody3D:
+		vel = (node as RigidBody3D).linear_velocity
+	elif "velocity" in node and node.get("velocity") is Vector3:
+		vel = node.get("velocity") as Vector3
+	elif "linear_velocity" in node and node.get("linear_velocity") is Vector3:
+		vel = node.get("linear_velocity") as Vector3
+	if Vector2(vel.x, vel.z).length() < 0.05:
+		return {"valid": false, "yaw_deg": 0.0}
+	return {"valid": true, "yaw_deg": rad_to_deg(atan2(-vel.x, -vel.z))}
+
+
+static func _resolve_bone_world_position(root: Node3D, bone_name: String) -> Dictionary:
+	var queue: Array[Node] = [root]
+	var visited: int = 0
+	while not queue.is_empty() and visited < 64:
+		var cur: Node = queue.pop_front() as Node
+		if cur == null or not is_instance_valid(cur):
+			continue
+		visited += 1
+		if cur is Skeleton3D:
+			var skel: Skeleton3D = cur as Skeleton3D
+			var b_idx: int = skel.find_bone(bone_name)
+			if b_idx >= 0:
+				var world_xf: Transform3D = skel.global_transform * skel.get_bone_global_pose(b_idx)
+				return {"found": true, "position": world_xf.origin}
+		for c_idx: int in range(cur.get_child_count()):
+			var ch: Node = cur.get_child(c_idx)
+			if ch != null and is_instance_valid(ch):
+				queue.append(ch)
+	return {"found": false, "position": Vector3.ZERO}
+
+
+static func _collect_target_collision_rids_3d(root: Node3D) -> Array[RID]:
+	var rids: Array[RID] = []
+	if root == null or not is_instance_valid(root):
+		return rids
+	var queue: Array[Node] = [root]
+	var visited: int = 0
+	while not queue.is_empty() and visited < 128:
+		var cur: Node = queue.pop_front() as Node
+		if cur == null or not is_instance_valid(cur):
+			continue
+		visited += 1
+		if cur is CollisionObject3D:
+			rids.append((cur as CollisionObject3D).get_rid())
+		for c_idx: int in range(cur.get_child_count()):
+			var ch: Node = cur.get_child(c_idx)
+			if ch != null and is_instance_valid(ch):
+				queue.append(ch)
+	return rids
+
+
+func _check_camera_occlusion_3d(target_world: Vector3, cam_pos: Vector3, exclude_rids: Array[RID]) -> Dictionary:
+	var result: Dictionary = {
+		"occluded": false,
+		"occluder_path": null,
+		"occluder_distance": null,
+	}
+	var root_vp: Viewport = _get_root_viewport()
+	if root_vp == null:
+		return result
+	var world_3d: World3D = root_vp.find_world_3d()
+	if world_3d == null or world_3d.direct_space_state == null:
+		return result
+	if target_world.distance_squared_to(cam_pos) < 0.0001:
+		return result
+
+	var ray: PhysicsRayQueryParameters3D = PhysicsRayQueryParameters3D.create(
+		target_world,
+		cam_pos,
+		0xFFFFFFFF,
+		exclude_rids
+	)
+	ray.collide_with_bodies = true
+	ray.collide_with_areas = false
+	var hit: Dictionary = world_3d.direct_space_state.intersect_ray(ray)
+	if hit.is_empty():
+		return result
+
+	var hit_pos: Vector3 = hit.get("position", cam_pos) as Vector3
+	var collider: Variant = hit.get("collider", null)
+	var occ_path: Variant = null
+	if collider is Node and is_instance_valid(collider):
+		var n: Node = collider as Node
+		occ_path = String(n.get_path()) if n.is_inside_tree() else String(n.name)
+	result["occluded"] = true
+	result["occluder_path"] = occ_path
+	result["occluder_distance"] = snappedf(target_world.distance_to(hit_pos), 0.001)
+	result["_hit_position"] = hit_pos
+	return result
 
 
 func _resolve_node_3d(raw_path: Variant) -> Node3D:
@@ -1504,12 +2241,8 @@ static func _safe_look_at(cam: Camera3D, target: Vector3, fallback_yaw_rad: floa
 	cam.look_at(target, up)
 
 
-func _build_meta(width: int, height: int, cfg: Dictionary, camera_pose: Dictionary) -> Dictionary:
-	var paused: bool = false
-	if _owner != null and is_instance_valid(_owner):
-		var tree: SceneTree = _owner.get_tree()
-		if tree != null:
-			paused = tree.paused
+func _build_meta(width: int, height: int, cfg: Dictionary, camera_pose: Dictionary, job: EncodeJob = null) -> Dictionary:
+	var paused: bool = job.sim_paused if job != null else _is_tree_paused()
 
 	var active_actions: Array[String] = []
 	if _active_actions_provider.is_valid():
@@ -1527,12 +2260,19 @@ func _build_meta(width: int, height: int, cfg: Dictionary, camera_pose: Dictiona
 		"width": width,
 		"height": height,
 		"fps_actual": snappedf(_fps_actual, 0.1) if _stream_enabled else 0.0,
+		"sim_paused": paused,
 		"paused": paused,
+		"sim_tick": job.sim_tick if job != null else _get_sim_tick(),
+		"render_frame": job.render_frame if job != null else Engine.get_frames_drawn(),
+		"sync_guarantee": job.sync_guarantee if job != null else "best_effort",
+		"physics_interpolation_enabled": job.physics_interpolation_enabled if job != null else _is_physics_interpolation_enabled(),
+		"physics_interpolation_fraction": job.physics_interpolation_fraction if job != null else Engine.get_physics_interpolation_fraction(),
 		"time_scale": Engine.time_scale,
 		"active_actions": active_actions,
 		"camera_pose": camera_pose,
 		"window_minimized": _is_window_minimized(),
 		"peek_active": _peek_active,
+		"readback_mode": job.readback_mode if job != null else "sync_texture",
 	}
 	if view_source == "detached_2d":
 		meta["canvas_layer_note"] = CANVAS_LAYER_NOTE
@@ -1581,39 +2321,123 @@ func _read_camera_3d_pose(cam3d: Camera3D, include_inheritance: bool) -> Diction
 		pose["attributes_matched"] = main_cam != null and cam3d.attributes == main_cam.attributes
 		if not _last_auto_frame_bounds.is_empty():
 			pose["auto_frame_bounds"] = _last_auto_frame_bounds.duplicate(true)
+		if not _last_target_bone.is_empty():
+			pose["target_bone"] = _last_target_bone
+		if not _last_occlusion_status.is_empty():
+			for occ_k: Variant in _last_occlusion_status.keys():
+				pose[occ_k] = _last_occlusion_status[occ_k]
 	return pose
 
 
-static func _compute_node_3d_visual_bounds(root: Node3D) -> Dictionary:
+static func _compute_node_3d_visual_bounds(root: Node3D, exclude_particles: bool = true) -> Dictionary:
 	var queue: Array[Node] = [root]
 	var visited_count: int = 0
 	var has_bounds: bool = false
 	var merged: AABB = AABB()
 
-	while not queue.is_empty() and visited_count < 128:
+	while not queue.is_empty() and visited_count < MAX_AUTO_FRAME_NODES:
 		var cur: Node = queue.pop_front() as Node
 		if cur == null or not is_instance_valid(cur):
 			continue
 		visited_count += 1
 		if cur is VisualInstance3D:
-			var vis: VisualInstance3D = cur as VisualInstance3D
-			if vis.visible:
-				var local_box: AABB = vis.get_aabb()
-				if local_box.size.length_squared() > 0.000001:
-					var xf: Transform3D = vis.global_transform
-					for corner_idx: int in range(8):
-						var world_pt: Vector3 = xf * local_box.get_endpoint(corner_idx)
-						if not has_bounds:
-							merged = AABB(world_pt, Vector3.ZERO)
-							has_bounds = true
-						else:
-							merged = merged.expand(world_pt)
+			if exclude_particles and (cur is GPUParticles3D or cur is CPUParticles3D):
+				pass
+			else:
+				var vis: VisualInstance3D = cur as VisualInstance3D
+				if vis.visible:
+					var local_box: AABB = vis.get_aabb()
+					if local_box.size.length_squared() > 0.000001:
+						var xf: Transform3D = vis.global_transform
+						for corner_idx: int in range(8):
+							var world_pt: Vector3 = xf * local_box.get_endpoint(corner_idx)
+							if not has_bounds:
+								merged = AABB(world_pt, Vector3.ZERO)
+								has_bounds = true
+							else:
+								merged = merged.expand(world_pt)
 		for c_idx: int in range(cur.get_child_count()):
 			var child: Node = cur.get_child(c_idx)
 			if child != null and is_instance_valid(child):
 				queue.append(child)
 
-	return {"valid": has_bounds, "aabb": merged}
+	return {
+		"valid": has_bounds,
+		"aabb": merged,
+		"truncated": not queue.is_empty(),
+		"visited_nodes": visited_count,
+	}
+
+
+static func _compute_node_2d_visual_bounds(root: Node) -> Dictionary:
+	var queue: Array[Node] = [root]
+	var visited_count: int = 0
+	var has_bounds: bool = false
+	var merged: Rect2 = Rect2()
+
+	while not queue.is_empty() and visited_count < MAX_AUTO_FRAME_NODES:
+		var cur: Node = queue.pop_front() as Node
+		if cur == null or not is_instance_valid(cur):
+			continue
+		visited_count += 1
+		var world_rect: Rect2 = Rect2()
+		var got_rect: bool = false
+		if cur is Sprite2D:
+			var spr: Sprite2D = cur as Sprite2D
+			if spr.visible and spr.texture != null:
+				var lr: Rect2 = spr.get_rect()
+				world_rect = _transform_rect2(spr.global_transform, lr)
+				got_rect = true
+		elif cur is Control:
+			var ctrl: Control = cur as Control
+			if ctrl.visible:
+				world_rect = ctrl.get_global_rect()
+				got_rect = world_rect.size.length_squared() > 0.001
+		elif cur is CollisionShape2D:
+			var cs2: CollisionShape2D = cur as CollisionShape2D
+			if cs2.shape != null:
+				var sr: Rect2 = cs2.shape.get_rect()
+				world_rect = _transform_rect2(cs2.global_transform, sr)
+				got_rect = true
+		elif cur is Polygon2D:
+			var poly: Polygon2D = cur as Polygon2D
+			if poly.visible and poly.polygon.size() > 0:
+				var pts: PackedVector2Array = poly.polygon
+				var p0: Vector2 = poly.global_transform * pts[0]
+				var pr: Rect2 = Rect2(p0, Vector2.ZERO)
+				for pt: Vector2 in pts:
+					pr = pr.expand(poly.global_transform * pt)
+				world_rect = pr
+				got_rect = true
+		if got_rect and world_rect.size.length_squared() > 0.001:
+			if not has_bounds:
+				merged = world_rect
+				has_bounds = true
+			else:
+				merged = merged.merge(world_rect)
+		for c_idx: int in range(cur.get_child_count()):
+			var ch: Node = cur.get_child(c_idx)
+			if ch != null and is_instance_valid(ch):
+				queue.append(ch)
+
+	return {
+		"valid": has_bounds,
+		"rect": merged,
+		"truncated": not queue.is_empty(),
+		"visited_nodes": visited_count,
+	}
+
+
+static func _transform_rect2(xf: Transform2D, local_rect: Rect2) -> Rect2:
+	var c0: Vector2 = xf * local_rect.position
+	var c1: Vector2 = xf * Vector2(local_rect.end.x, local_rect.position.y)
+	var c2: Vector2 = xf * local_rect.end
+	var c3: Vector2 = xf * Vector2(local_rect.position.x, local_rect.end.y)
+	var r: Rect2 = Rect2(c0, Vector2.ZERO)
+	r = r.expand(c1)
+	r = r.expand(c2)
+	r = r.expand(c3)
+	return r
 
 
 static func _read_camera_2d_pose(cam2d: Camera2D) -> Dictionary:
@@ -1657,7 +2481,12 @@ func _build_view_state_response(_reset_occurred: bool) -> Dictionary:
 		"agent_view_config": _public_config(_agent_view_config),
 		"human_peek_config": _public_config(_human_peek_config),
 		"effective_config": _public_config(effective_ref),
+		"camera_pose": _read_camera_pose_for_config(effective_ref),
 	}
+	if not _last_auto_frame_bounds.is_empty():
+		resp["auto_frame_bounds"] = _last_auto_frame_bounds.duplicate(true)
+	if not _last_occlusion_status.is_empty():
+		resp["occlusion_status"] = _last_occlusion_status.duplicate(true)
 	if str(effective_ref.get("view_source", "main")) == "detached_3d" or str(_agent_view_config.get("view_source", "main")) == "detached_3d":
 		resp["camera_inheritance"] = _build_camera_inheritance_report()
 	if str(effective_ref.get("view_source", "main")) == "detached_2d":
@@ -1707,6 +2536,12 @@ static func _make_default_config() -> Dictionary:
 		"follow_target_yaw": false,
 		"auto_frame": false,
 		"auto_frame_margin": 1.35,
+		"exclude_particles": true,
+		"avoid_occlusion": "off",
+		"forward_axis": "-z",
+		"forward_yaw_offset_deg": 0.0,
+		"yaw_source_path": null,
+		"target_bone": null,
 		"projection": "perspective",
 		"fov": 60.0,
 		"ortho_size": 10.0,
@@ -1830,6 +2665,24 @@ static func _merge_view_config(base: Dictionary, partial: Dictionary) -> Diction
 		next["auto_frame"] = partial["auto_frame"] as bool
 	if partial.has("auto_frame_margin") and _is_number(partial["auto_frame_margin"]):
 		next["auto_frame_margin"] = clampf(float(partial["auto_frame_margin"]), 1.05, 3.0)
+	if partial.has("exclude_particles") and partial["exclude_particles"] is bool:
+		next["exclude_particles"] = partial["exclude_particles"] as bool
+	if partial.has("avoid_occlusion") and partial["avoid_occlusion"] != null:
+		var raw_ao: Variant = partial["avoid_occlusion"]
+		if not (raw_ao is String) or not VALID_AVOID_OCCLUSION.has((raw_ao as String).strip_edges().to_lower()):
+			return _make_invalid_config_error("Invalid avoid_occlusion: %s" % str(raw_ao))
+		next["avoid_occlusion"] = (raw_ao as String).strip_edges().to_lower()
+	if partial.has("forward_axis") and partial["forward_axis"] != null:
+		var raw_fa: Variant = partial["forward_axis"]
+		if not (raw_fa is String) or not VALID_FORWARD_AXES.has((raw_fa as String).strip_edges().to_lower()):
+			return _make_invalid_config_error("Invalid forward_axis: %s" % str(raw_fa))
+		next["forward_axis"] = (raw_fa as String).strip_edges().to_lower()
+	if partial.has("forward_yaw_offset_deg") and _is_number(partial["forward_yaw_offset_deg"]):
+		next["forward_yaw_offset_deg"] = float(partial["forward_yaw_offset_deg"])
+	if partial.has("yaw_source_path"):
+		next["yaw_source_path"] = partial["yaw_source_path"] if (partial["yaw_source_path"] is String) else null
+	if partial.has("target_bone"):
+		next["target_bone"] = partial["target_bone"] if (partial["target_bone"] is String) else null
 
 	if partial.has("projection") and partial["projection"] != null:
 		var raw_proj: Variant = partial["projection"]

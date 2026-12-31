@@ -6,6 +6,7 @@ const SETTING_ALLOW_WARP_MOUSE: String = "godot_livemcp/security/allow_warp_mous
 const APP_DIR_NAME: String = "godot-livemcp"
 const SESSIONS_SUBDIR: String = "sessions"
 const POLL_INTERVAL_SEC: float = 1.0
+const FULL_RESCAN_INTERVAL_MS: int = 5000
 const SCHEMA_VERSION: int = 1
 const LOCAL_VIEWER_PREFIXES: Array[String] = [
 	"http://127.0.0.1:",
@@ -23,6 +24,10 @@ var _allow_warp_mouse_check: CheckBox = null
 var _copy_config_button: Button = null
 var _open_viewer_button: Button = null
 var _current_viewer_url: String = ""
+var _current_session_token: String = ""
+var _last_dir_signature: String = ""
+var _cached_manifest_pid: int = 0
+var _last_full_scan_ms: int = 0
 
 
 func _ready() -> void:
@@ -35,7 +40,7 @@ func _ready() -> void:
 	_poll_timer.wait_time = POLL_INTERVAL_SEC
 	_poll_timer.one_shot = false
 	_poll_timer.autostart = false
-	_poll_timer.timeout.connect(refresh_status)
+	_poll_timer.timeout.connect(_on_poll_timeout)
 	add_child(_poll_timer)
 	_poll_timer.start()
 
@@ -43,10 +48,20 @@ func _ready() -> void:
 func _exit_tree() -> void:
 	if _poll_timer != null and is_instance_valid(_poll_timer):
 		_poll_timer.stop()
-		if _poll_timer.timeout.is_connected(refresh_status):
-			_poll_timer.timeout.disconnect(refresh_status)
+		if _poll_timer.timeout.is_connected(_on_poll_timeout):
+			_poll_timer.timeout.disconnect(_on_poll_timeout)
 		_poll_timer.queue_free()
 	_poll_timer = null
+
+
+func _on_poll_timeout() -> void:
+	var sessions_dir: String = resolve_sessions_dir()
+	var sig: String = _compute_sessions_signature(sessions_dir)
+	var now_ms: int = Time.get_ticks_msec()
+	var cached_pid_alive: bool = _cached_manifest_pid <= 0 or OS.is_process_running(_cached_manifest_pid)
+	if sig == _last_dir_signature and cached_pid_alive and (now_ms - _last_full_scan_ms) < FULL_RESCAN_INTERVAL_MS:
+		return
+	refresh_status()
 
 
 func build_mcp_config_json() -> String:
@@ -93,15 +108,22 @@ func refresh_status() -> void:
 	_build_ui()
 	_sync_security_controls()
 
+	var sessions_dir: String = resolve_sessions_dir()
+	_last_dir_signature = _compute_sessions_signature(sessions_dir)
+	_last_full_scan_ms = Time.get_ticks_msec()
+
 	var manifest: Dictionary = _find_latest_live_manifest()
 	if manifest.is_empty():
+		_cached_manifest_pid = 0
 		_status_label.text = "Idle"
 		_meta_label.text = "No active debug session for this project."
 		_current_viewer_url = ""
+		_current_session_token = ""
 		_open_viewer_button.disabled = true
 		return
 
 	var pid: int = int(manifest.get("pid", 0))
+	_cached_manifest_pid = pid
 	var port: int = int(manifest.get("port", 0))
 	var status_value: String = str(manifest.get("status", "listening"))
 	var client_raw: Variant = manifest.get("connected_client_name", null)
@@ -123,6 +145,8 @@ func refresh_status() -> void:
 		_meta_label.text = "PID %d | Port %d" % [pid, port]
 
 	var viewer_url_raw: Variant = manifest.get("viewer_url", null)
+	var token_raw: Variant = manifest.get("token", "")
+	_current_session_token = (token_raw as String).strip_edges() if token_raw is String else ""
 	if _is_safe_viewer_url(viewer_url_raw):
 		_current_viewer_url = viewer_url_raw as String
 		_open_viewer_button.disabled = false
@@ -239,7 +263,34 @@ func _on_copy_mcp_config_pressed() -> void:
 func _on_open_viewer_pressed() -> void:
 	if not _is_safe_viewer_url(_current_viewer_url):
 		return
-	OS.shell_open(_current_viewer_url)
+	var target_url: String = _current_viewer_url
+	if not target_url.contains("?") and not _current_session_token.is_empty():
+		var ctx: HashingContext = HashingContext.new()
+		if ctx.start(HashingContext.HASH_SHA256) == OK:
+			ctx.update(("godot-livemcp-dock:" + _current_session_token).to_utf8_buffer())
+			var digest: String = ctx.finish().hex_encode()
+			if not target_url.ends_with("/"):
+				target_url += "/"
+			target_url += "?dock_auth=" + digest
+	OS.shell_open(target_url)
+
+
+func _compute_sessions_signature(sessions_dir: String) -> String:
+	var dir: DirAccess = DirAccess.open(sessions_dir)
+	if dir == null:
+		return ""
+	var parts: PackedStringArray = PackedStringArray()
+	dir.list_dir_begin()
+	var entry: String = dir.get_next()
+	while not entry.is_empty():
+		if not dir.current_is_dir() and entry.ends_with(".json"):
+			var full_path: String = sessions_dir.path_join(entry)
+			var mtime: int = FileAccess.get_modified_time(full_path)
+			parts.append("%s:%d" % [entry, mtime])
+		entry = dir.get_next()
+	dir.list_dir_end()
+	parts.sort()
+	return "|".join(parts)
 
 
 func _find_latest_live_manifest() -> Dictionary:

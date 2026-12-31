@@ -22,8 +22,41 @@ const DEFAULT_COLLISION_MASK: int = 0xFFFFFFFF
 const DEFAULT_MAX_QUERY_RESULTS: int = 32
 const MAX_QUERY_RESULTS: int = 64
 const AGENT_TELEMETRY_GROUP: StringName = &"agent_telemetry"
+const INTERNAL_BRIDGE_ROOT: String = "/root/GodotLiveMCP"
+const CALL_METHOD_DENYLIST: Array[String] = [
+	"set_script",
+	"free",
+	"queue_free",
+	"propagate_call",
+	"call",
+	"call_deferred",
+	"callv",
+	"call_group",
+	"call_group_flags",
+	"set",
+	"set_deferred",
+	"set_indexed",
+	"set_meta",
+	"eval",
+]
+const SAFE_READONLY_GETTERS: Array[String] = [
+	"is_on_floor",
+	"is_on_wall",
+	"is_on_ceiling",
+	"is_playing",
+	"get_current_node",
+	"get_slide_collision_count",
+	"get_real_velocity",
+	"get_floor_normal",
+	"get_overlapping_bodies",
+	"get_overlapping_areas",
+]
+const MAX_PROP_CACHE_ENTRIES: int = 512
+
+static var _prop_list_cache: Dictionary = {}
 
 var _owner: Node = null
+var _sim_tick_provider: Callable = Callable()
 var _providers: Dictionary = {}
 var _pending_physics_queries: Array[Dictionary] = []
 var _pending_snapshots: Array[Dictionary] = []
@@ -32,8 +65,19 @@ var _deferred_flush_scheduled: bool = false
 var _shutting_down: bool = false
 
 
-func _init(owner: Node) -> void:
+func _init(owner: Node, sim_tick_provider: Callable = Callable()) -> void:
 	_owner = owner
+	_sim_tick_provider = sim_tick_provider
+
+
+func set_sim_tick_provider(sim_tick_provider: Callable) -> void:
+	_sim_tick_provider = sim_tick_provider
+
+
+func _get_sim_tick() -> int:
+	if _sim_tick_provider.is_valid():
+		return int(_sim_tick_provider.call())
+	return Engine.get_physics_frames()
 
 
 func register_provider(key: String, provider: Callable) -> void:
@@ -84,6 +128,7 @@ func shutdown() -> void:
 	_pending_snapshots.clear()
 	_deferred_snapshots.clear()
 	_providers.clear()
+	_prop_list_cache.clear()
 	_owner = null
 
 
@@ -101,9 +146,23 @@ func scene_tree(params: Dictionary) -> Dictionary:
 	elif raw_root_path != null:
 		return _err_result(ERR_INVALID_TELEMETRY_PARAMS, "INVALID_TELEMETRY_PARAMS: 'root_path' must be a string", "INVALID_TELEMETRY_PARAMS")
 
+	var include_internal: bool = _to_bool(params.get("include_internal", false), false)
+	if not include_internal and _is_internal_bridge_path(root_path):
+		return _err_result(
+			ERR_PERMISSION_DENIED,
+			"PERMISSION_DENIED: Access to internal GodotLiveMCP runtime nodes is forbidden",
+			"PERMISSION_DENIED"
+		)
+
 	var root_node: Node = _resolve_node(tree, root_path)
 	if root_node == null:
 		return _err_result(ERR_NODE_NOT_FOUND, "NODE_NOT_FOUND: Node '%s' does not exist" % root_path, "NODE_NOT_FOUND")
+	if not include_internal and _is_internal_bridge_node(root_node):
+		return _err_result(
+			ERR_PERMISSION_DENIED,
+			"PERMISSION_DENIED: Access to internal GodotLiveMCP runtime nodes is forbidden",
+			"PERMISSION_DENIED"
+		)
 
 	var max_depth: int = clampi(_to_int(params.get("max_depth", DEFAULT_SCENE_TREE_MAX_DEPTH), DEFAULT_SCENE_TREE_MAX_DEPTH), 0, MAX_SCENE_TREE_MAX_DEPTH)
 	var max_nodes: int = clampi(_to_int(params.get("max_nodes", DEFAULT_SCENE_TREE_MAX_NODES), DEFAULT_SCENE_TREE_MAX_NODES), 1, MAX_SCENE_TREE_MAX_NODES)
@@ -118,16 +177,21 @@ func scene_tree(params: Dictionary) -> Dictionary:
 	if raw_group is String:
 		group_filter = (raw_group as String).strip_edges()
 
+	var compact: bool = _to_bool(params.get("compact", false), false)
+
 	var state: Dictionary = {
 		"count": 0,
 		"truncated": false,
 		"has_filter": (not class_filter.is_empty()) or (not group_filter.is_empty()),
+		"include_internal": include_internal,
+		"compact": compact,
 	}
 	var root_entry: Variant = _traverse_scene_tree(root_node, 0, max_depth, max_nodes, class_filter, group_filter, state)
 	return _ok_result({
 		"root": root_entry,
 		"node_count": int(state["count"]),
 		"truncated": bool(state["truncated"]),
+		"compact": compact,
 	})
 
 
@@ -140,14 +204,35 @@ func inspect_node(params: Dictionary) -> Dictionary:
 	if not (raw_path is String) or (raw_path as String).strip_edges().is_empty():
 		return _err_result(ERR_INVALID_TELEMETRY_PARAMS, "INVALID_TELEMETRY_PARAMS: 'node_path' must be a non-empty string", "INVALID_TELEMETRY_PARAMS")
 	var node_path: String = (raw_path as String).strip_edges()
+	if _is_internal_bridge_path(node_path):
+		return _err_result(
+			ERR_PERMISSION_DENIED,
+			"PERMISSION_DENIED: Access to internal GodotLiveMCP runtime nodes is forbidden",
+			"PERMISSION_DENIED"
+		)
 
 	var node: Node = _resolve_node(tree, node_path)
 	if node == null:
 		return _err_result(ERR_NODE_NOT_FOUND, "NODE_NOT_FOUND: Node '%s' does not exist" % node_path, "NODE_NOT_FOUND")
+	if _is_internal_bridge_node(node):
+		return _err_result(
+			ERR_PERMISSION_DENIED,
+			"PERMISSION_DENIED: Access to internal GodotLiveMCP runtime nodes is forbidden",
+			"PERMISSION_DENIED"
+		)
 
 	var object_depth: int = clampi(_to_int(params.get("object_depth", 0), 0), 0, MAX_OBJECT_DEPTH)
+	var scope: String = "script"
+	var raw_scope: Variant = params.get("scope", null)
+	if raw_scope != null:
+		if not (raw_scope is String):
+			return _err_result(ERR_INVALID_TELEMETRY_PARAMS, "INVALID_TELEMETRY_PARAMS: 'scope' must be 'script', 'transform', or 'all'", "INVALID_TELEMETRY_PARAMS")
+		scope = (raw_scope as String).strip_edges().to_lower()
+		if scope != "script" and scope != "transform" and scope != "all":
+			return _err_result(ERR_INVALID_TELEMETRY_PARAMS, "INVALID_TELEMETRY_PARAMS: Unsupported scope '%s' (expected 'script', 'transform', or 'all')" % scope, "INVALID_TELEMETRY_PARAMS")
 	var requested_props: Variant = params.get("properties", null)
 	var props_out: Dictionary = {}
+	var missing_props: Array[String] = []
 
 	if requested_props is Array and not (requested_props as Array).is_empty():
 		var prop_list: Array = requested_props as Array
@@ -160,26 +245,37 @@ func inspect_node(params: Dictionary) -> Dictionary:
 			if prop_name.is_empty():
 				continue
 			if not prop_name.contains(".") and not prop_name.contains("["):
-				if _object_has_property(node, prop_name) or (prop_name in node and not node.has_method(prop_name)):
+				if _object_has_property(node, prop_name):
 					props_out[prop_name] = serialize_variant(node.get(prop_name), 0, object_depth, {})
+				else:
+					var getter_res: Dictionary = _try_readonly_getter(node, prop_name)
+					if bool(getter_res.get("found", false)):
+						props_out[prop_name] = serialize_variant(getter_res["value"], 0, object_depth, {})
+					else:
+						missing_props.append(prop_name)
 			else:
 				var resolved: Dictionary = _resolve_property_path(node, prop_name)
 				if bool(resolved.get("found", false)):
 					props_out[prop_name] = serialize_variant(resolved["value"], 0, object_depth, {})
+				else:
+					missing_props.append(prop_name)
 		if prop_list.size() > MAX_COLLECTION_ITEMS:
 			props_out["__truncated"] = true
 			props_out["__omitted"] = prop_list.size() - MAX_COLLECTION_ITEMS
 	elif requested_props != null and not (requested_props is Array):
 		return _err_result(ERR_INVALID_TELEMETRY_PARAMS, "INVALID_TELEMETRY_PARAMS: 'properties' must be an array of strings or null", "INVALID_TELEMETRY_PARAMS")
 	else:
-		_populate_default_properties(node, props_out, object_depth)
+		_populate_default_properties(node, props_out, object_depth, scope)
 
-	return _ok_result({
+	var inspect_result: Dictionary = {
 		"path": String(node.get_path()) if node.is_inside_tree() else node_path,
 		"type": node.get_class(),
 		"groups": _get_public_groups(node),
 		"properties": props_out,
-	})
+	}
+	if not missing_props.is_empty():
+		inspect_result["missing_properties"] = missing_props
+	return _ok_result(inspect_result)
 
 
 func request_snapshot(params: Dictionary, callback: Callable) -> void:
@@ -192,15 +288,22 @@ func request_snapshot(params: Dictionary, callback: Callable) -> void:
 	var include_performance: bool = _to_bool(params.get("include_performance", true), true)
 	var include_custom: bool = _to_bool(params.get("include_custom", true), true)
 	var at_physics_end: bool = _to_bool(params.get("snapshot_at_physics_end", true), true)
+	var parsed_track: Dictionary = parse_track_nodes(params.get("track_nodes", null))
+	if not bool(parsed_track.get("ok", false)):
+		if callback.is_valid():
+			callback.call(false, parsed_track["error"] as Dictionary)
+		return
+	var compiled_track: Array[Dictionary] = compile_track_nodes(parsed_track["nodes"] as Dictionary)
 
 	if not at_physics_end:
 		if callback.is_valid():
-			callback.call(true, _collect_snapshot(tree, include_performance, include_custom))
+			callback.call(true, _collect_snapshot(tree, include_performance, include_custom, compiled_track))
 		return
 
 	_pending_snapshots.append({
 		"include_performance": include_performance,
 		"include_custom": include_custom,
+		"compiled_track": compiled_track,
 		"callback": callback,
 	})
 
@@ -208,130 +311,335 @@ func request_snapshot(params: Dictionary, callback: Callable) -> void:
 func collect_snapshot_now(
 	include_performance: bool = false,
 	include_custom: bool = true,
-	track_nodes: Dictionary = {}
+	track_nodes: Variant = {}
 ) -> Dictionary:
 	var tree: SceneTree = _get_tree()
 	if tree == null:
 		return {}
-	var snap: Dictionary = _collect_snapshot(tree, include_performance, include_custom)
+	var compiled_track: Array = []
+	if track_nodes is Array:
+		compiled_track = track_nodes as Array
+	elif track_nodes is Dictionary and not (track_nodes as Dictionary).is_empty():
+		compiled_track = compile_track_nodes(track_nodes as Dictionary)
+	var snap: Dictionary = _collect_snapshot(tree, include_performance, include_custom, compiled_track)
 	if not include_performance:
 		snap.erase("performance")
-	if not track_nodes.is_empty():
-		snap["tracked_nodes"] = _sample_tracked_nodes(tree, track_nodes)
+	if not include_custom:
+		snap.erase("custom_monitors")
+		snap.erase("custom_providers")
 	return snap
 
 
-func _sample_tracked_nodes(tree: SceneTree, track_nodes: Dictionary) -> Dictionary:
-	var tracked_out: Dictionary = {}
+static func parse_track_nodes(raw: Variant) -> Dictionary:
+	if raw == null:
+		return {"ok": true, "nodes": {}}
+	var out: Dictionary = {}
+	if raw is Array:
+		var arr: Array = raw as Array
+		var limit: int = mini(arr.size(), MAX_TRACKED_NODES)
+		for i: int in range(limit):
+			if not (arr[i] is String):
+				return _err_result(
+					ERR_INVALID_TELEMETRY_PARAMS,
+					"INVALID_TELEMETRY_PARAMS: 'track_nodes' array elements must be node path strings",
+					"INVALID_TELEMETRY_PARAMS"
+				)
+			var p: String = (arr[i] as String).strip_edges()
+			if not p.is_empty():
+				out[p] = []
+		return {"ok": true, "nodes": out}
+	if raw is Dictionary:
+		var d: Dictionary = raw as Dictionary
+		var keys: Array = d.keys()
+		var k_limit: int = mini(keys.size(), MAX_TRACKED_NODES)
+		for i: int in range(k_limit):
+			var k: String = str(keys[i]).strip_edges()
+			if k.is_empty():
+				continue
+			var v: Variant = d[keys[i]]
+			if v == null:
+				out[k] = []
+			elif v is Array:
+				var props: Array[String] = []
+				var varr: Array = v as Array
+				var p_limit: int = mini(varr.size(), MAX_TRACKED_PROPS_PER_NODE)
+				for j: int in range(p_limit):
+					if not (varr[j] is String):
+						return _err_result(
+							ERR_INVALID_TELEMETRY_PARAMS,
+							"INVALID_TELEMETRY_PARAMS: 'track_nodes' property expressions must be strings",
+							"INVALID_TELEMETRY_PARAMS"
+						)
+					var expr: String = (varr[j] as String).strip_edges()
+					if not expr.is_empty():
+						props.append(expr)
+				out[k] = props
+			else:
+				return _err_result(
+					ERR_INVALID_TELEMETRY_PARAMS,
+					"INVALID_TELEMETRY_PARAMS: 'track_nodes' dictionary values must be arrays of property strings",
+					"INVALID_TELEMETRY_PARAMS"
+				)
+		return {"ok": true, "nodes": out}
+	return _err_result(
+		ERR_INVALID_TELEMETRY_PARAMS,
+		"INVALID_TELEMETRY_PARAMS: 'track_nodes' must be an array of paths or a map of path -> properties",
+		"INVALID_TELEMETRY_PARAMS"
+	)
+
+
+static func compile_track_nodes(track_nodes: Dictionary) -> Array[Dictionary]:
+	var plan: Array[Dictionary] = []
+	if track_nodes.is_empty():
+		return plan
 	var keys: Array = track_nodes.keys()
 	var node_limit: int = mini(keys.size(), MAX_TRACKED_NODES)
 	for i: int in range(node_limit):
 		var node_path: String = str(keys[i]).strip_edges()
 		if node_path.is_empty():
 			continue
-		var node: Node = _resolve_node(tree, node_path)
-		if node == null or not is_instance_valid(node):
-			tracked_out[node_path] = {"__missing": true}
-			continue
 		var raw_props: Variant = track_nodes[keys[i]]
 		var prop_list: Array = raw_props as Array if (raw_props is Array) else []
-		var node_data: Dictionary = {}
-		if prop_list.is_empty():
-			if node is Node3D:
-				node_data["global_position"] = serialize_variant((node as Node3D).global_position, 0)
-				node_data["rotation_degrees"] = serialize_variant((node as Node3D).rotation_degrees, 0)
-				if "velocity" in node:
-					node_data["velocity"] = serialize_variant(node.get("velocity"), 0)
-				if node is CharacterBody3D:
-					node_data["on_floor"] = (node as CharacterBody3D).is_on_floor()
-			elif node is Node2D:
-				node_data["global_position"] = serialize_variant((node as Node2D).global_position, 0)
-				node_data["rotation_degrees"] = serialize_variant((node as Node2D).rotation_degrees, 0)
-				if "velocity" in node:
-					node_data["velocity"] = serialize_variant(node.get("velocity"), 0)
-				if node is CharacterBody2D:
-					node_data["on_floor"] = (node as CharacterBody2D).is_on_floor()
-			elif node is Control:
-				node_data["global_position"] = serialize_variant((node as Control).global_position, 0)
-				node_data["size"] = serialize_variant((node as Control).size, 0)
-				node_data["visible"] = (node as Control).visible
+		var compiled_props: Array[Dictionary] = []
+		var p_limit: int = mini(prop_list.size(), MAX_TRACKED_PROPS_PER_NODE)
+		for p_idx: int in range(p_limit):
+			var expr: String = str(prop_list[p_idx]).strip_edges()
+			if expr.is_empty():
+				continue
+			var is_simple: bool = not expr.contains(".") and not expr.contains("[")
+			compiled_props.append({
+				"expr": expr,
+				"expr_sn": StringName(expr),
+				"simple": is_simple,
+				"verified_node_id": 0,
+				"tokens": [] if is_simple else _parse_property_path(expr),
+			})
+		plan.append({
+			"path": node_path,
+			"denied": _is_internal_bridge_path(node_path),
+			"cached_id": 0,
+			"safe_id": 0,
+			"props": compiled_props,
+		})
+	return plan
+
+
+func _sample_compiled_track_nodes(tree: SceneTree, compiled_plan: Array) -> Dictionary:
+	var tracked_out: Dictionary = {}
+	var missing_nodes: Array[String] = []
+	var missing_props_map: Dictionary = {}
+
+	for entry_v: Variant in compiled_plan:
+		var entry: Dictionary = entry_v as Dictionary
+		var node_path: String = str(entry["path"])
+		if bool(entry["denied"]):
+			tracked_out[node_path] = {"__denied": true, "error": "PERMISSION_DENIED"}
+			continue
+
+		var node: Node = null
+		var cached_id: int = int(entry["cached_id"])
+		if cached_id != 0:
+			var inst: Object = instance_from_id(cached_id)
+			if inst != null and is_instance_valid(inst) and inst is Node and (inst as Node).is_inside_tree():
+				node = inst as Node
+		if node == null:
+			node = _resolve_node(tree, node_path)
+			if node != null and is_instance_valid(node):
+				cached_id = node.get_instance_id()
+				entry["cached_id"] = cached_id
 			else:
-				node_data["type"] = node.get_class()
+				entry["cached_id"] = 0
+				entry["safe_id"] = 0
+
+		if node == null:
+			tracked_out[node_path] = {"__missing": true}
+			missing_nodes.append(node_path)
+			continue
+		if int(entry["safe_id"]) != cached_id:
+			if _is_internal_bridge_node(node):
+				entry["denied"] = true
+				tracked_out[node_path] = {"__denied": true, "error": "PERMISSION_DENIED"}
+				continue
+			entry["safe_id"] = cached_id
+
+		var compiled_props: Array = entry["props"] as Array
+		var node_data: Dictionary = {}
+		if compiled_props.is_empty():
+			_extract_default_tracked_node(node, node_data)
 		else:
-			var p_limit: int = mini(prop_list.size(), MAX_TRACKED_PROPS_PER_NODE)
-			for p_idx: int in range(p_limit):
-				var expr: String = str(prop_list[p_idx]).strip_edges()
-				if expr.is_empty():
-					continue
-				var resolved: Dictionary = _resolve_property_path(node, expr)
-				if bool(resolved.get("found", false)):
-					node_data[expr] = serialize_variant(resolved["value"], 0, 1, {})
+			var node_missing: Array[String] = []
+			for p_item: Variant in compiled_props:
+				var p_spec: Dictionary = p_item as Dictionary
+				var expr: String = str(p_spec["expr"])
+				if bool(p_spec["simple"]):
+					var expr_sn: StringName = p_spec["expr_sn"] as StringName
+					if int(p_spec["verified_node_id"]) == cached_id:
+						node_data[expr] = serialize_variant(node.get(expr_sn), 0, 1)
+					elif _object_has_property(node, expr):
+						p_spec["verified_node_id"] = cached_id
+						node_data[expr] = serialize_variant(node.get(expr_sn), 0, 1)
+					else:
+						var getter_res: Dictionary = _try_readonly_getter(node, expr)
+						if bool(getter_res.get("found", false)):
+							node_data[expr] = serialize_variant(getter_res["value"], 0, 1)
+						else:
+							node_missing.append(expr)
+				else:
+					var tokens: Array = p_spec["tokens"] as Array
+					var resolved: Dictionary = _resolve_compiled_tokens(node, tokens)
+					if bool(resolved.get("found", false)):
+						node_data[expr] = serialize_variant(resolved["value"], 0, 1)
+					else:
+						node_missing.append(expr)
+			if not node_missing.is_empty():
+				node_data["missing_properties"] = node_missing
+				missing_props_map[node_path] = node_missing
 		tracked_out[node_path] = node_data
-	return tracked_out
+
+	return {
+		"tracked_nodes": tracked_out,
+		"missing_nodes": missing_nodes,
+		"missing_properties": missing_props_map,
+	}
 
 
-func request_physics_query(params: Dictionary, callback: Callable) -> void:
-	var tree: SceneTree = _get_tree()
-	if tree == null:
-		if callback.is_valid():
-			callback.call(false, _make_error(ERR_PHYSICS_UNAVAILABLE, "PHYSICS_UNAVAILABLE: SceneTree is unavailable", "PHYSICS_UNAVAILABLE"))
-		return
+static func _extract_default_tracked_node(node: Node, node_data: Dictionary) -> void:
+	if node is RigidBody3D:
+		var rb3: RigidBody3D = node as RigidBody3D
+		node_data["global_position"] = _ser_vec3(rb3.global_position)
+		node_data["rotation_degrees"] = _ser_vec3(rb3.rotation_degrees)
+		node_data["linear_velocity"] = _ser_vec3(rb3.linear_velocity)
+		node_data["angular_velocity"] = _ser_vec3(rb3.angular_velocity)
+		node_data["sleeping"] = rb3.sleeping
+		node_data["freeze"] = rb3.freeze
+	elif node is RigidBody2D:
+		var rb2: RigidBody2D = node as RigidBody2D
+		node_data["global_position"] = _ser_vec2(rb2.global_position)
+		node_data["rotation_degrees"] = _safe_float(rb2.rotation_degrees)
+		node_data["linear_velocity"] = _ser_vec2(rb2.linear_velocity)
+		node_data["angular_velocity"] = _safe_float(rb2.angular_velocity)
+		node_data["sleeping"] = rb2.sleeping
+		node_data["freeze"] = rb2.freeze
+	elif node is CharacterBody3D:
+		var cb3: CharacterBody3D = node as CharacterBody3D
+		node_data["global_position"] = _ser_vec3(cb3.global_position)
+		node_data["rotation_degrees"] = _ser_vec3(cb3.rotation_degrees)
+		node_data["velocity"] = _ser_vec3(cb3.velocity)
+		node_data["real_velocity"] = _ser_vec3(cb3.get_real_velocity())
+		node_data["on_floor"] = cb3.is_on_floor()
+		node_data["on_wall"] = cb3.is_on_wall()
+		node_data["on_ceiling"] = cb3.is_on_ceiling()
+		node_data["floor_normal"] = _ser_vec3(cb3.get_floor_normal())
+		node_data["slide_collision_count"] = cb3.get_slide_collision_count()
+	elif node is CharacterBody2D:
+		var cb2: CharacterBody2D = node as CharacterBody2D
+		node_data["global_position"] = _ser_vec2(cb2.global_position)
+		node_data["rotation_degrees"] = _safe_float(cb2.rotation_degrees)
+		node_data["velocity"] = _ser_vec2(cb2.velocity)
+		node_data["real_velocity"] = _ser_vec2(cb2.get_real_velocity())
+		node_data["on_floor"] = cb2.is_on_floor()
+		node_data["on_wall"] = cb2.is_on_wall()
+		node_data["on_ceiling"] = cb2.is_on_ceiling()
+		node_data["floor_normal"] = _ser_vec2(cb2.get_floor_normal())
+		node_data["slide_collision_count"] = cb2.get_slide_collision_count()
+	elif node is Area3D:
+		var a3: Area3D = node as Area3D
+		node_data["global_position"] = _ser_vec3(a3.global_position)
+		node_data["rotation_degrees"] = _ser_vec3(a3.rotation_degrees)
+		node_data["monitoring"] = a3.monitoring
+		node_data["monitorable"] = a3.monitorable
+		node_data["overlapping_bodies_count"] = a3.get_overlapping_bodies().size()
+		node_data["overlapping_areas_count"] = a3.get_overlapping_areas().size()
+	elif node is Area2D:
+		var a2: Area2D = node as Area2D
+		node_data["global_position"] = _ser_vec2(a2.global_position)
+		node_data["rotation_degrees"] = _safe_float(a2.rotation_degrees)
+		node_data["monitoring"] = a2.monitoring
+		node_data["monitorable"] = a2.monitorable
+		node_data["overlapping_bodies_count"] = a2.get_overlapping_bodies().size()
+		node_data["overlapping_areas_count"] = a2.get_overlapping_areas().size()
+	elif node is AnimationPlayer:
+		var ap: AnimationPlayer = node as AnimationPlayer
+		var cur_anim: String = ap.current_animation
+		node_data["current_animation"] = cur_anim
+		node_data["assigned_animation"] = ap.assigned_animation
+		node_data["is_playing"] = ap.is_playing()
+		node_data["speed_scale"] = _safe_float(ap.speed_scale)
+		if not cur_anim.is_empty():
+			node_data["current_animation_position"] = _safe_float(ap.current_animation_position)
+			node_data["current_animation_length"] = _safe_float(ap.current_animation_length)
+		else:
+			node_data["current_animation_position"] = 0.0
+			node_data["current_animation_length"] = 0.0
+	elif node is AnimationTree:
+		var at: AnimationTree = node as AnimationTree
+		node_data["active"] = at.active
+		var pb: Variant = at.get("parameters/playback")
+		if pb is AnimationNodeStateMachinePlayback:
+			var sm: AnimationNodeStateMachinePlayback = pb as AnimationNodeStateMachinePlayback
+			node_data["playback_current_node"] = String(sm.get_current_node())
+			node_data["playback_is_playing"] = sm.is_playing()
+	elif node is Node3D:
+		var n3: Node3D = node as Node3D
+		node_data["global_position"] = _ser_vec3(n3.global_position)
+		node_data["rotation_degrees"] = _ser_vec3(n3.rotation_degrees)
+		if _object_has_property(n3, "velocity"):
+			node_data["velocity"] = serialize_variant(n3.get("velocity"), 0)
+	elif node is Node2D:
+		var n2: Node2D = node as Node2D
+		node_data["global_position"] = _ser_vec2(n2.global_position)
+		node_data["rotation_degrees"] = _safe_float(n2.rotation_degrees)
+		if _object_has_property(n2, "velocity"):
+			node_data["velocity"] = serialize_variant(n2.get("velocity"), 0)
+	elif node is Control:
+		var ctrl: Control = node as Control
+		node_data["global_position"] = _ser_vec2(ctrl.global_position)
+		node_data["size"] = _ser_vec2(ctrl.size)
+		node_data["visible"] = ctrl.visible
+	else:
+		node_data["type"] = node.get_class()
 
+
+func parse_physics_query_params(params: Dictionary) -> Dictionary:
 	var raw_space: Variant = params.get("space", "")
 	if not (raw_space is String):
-		if callback.is_valid():
-			callback.call(false, _make_error(ERR_INVALID_TELEMETRY_PARAMS, "INVALID_TELEMETRY_PARAMS: 'space' must be '3d' or '2d'", "INVALID_TELEMETRY_PARAMS"))
-		return
+		return _err_result(ERR_INVALID_TELEMETRY_PARAMS, "INVALID_TELEMETRY_PARAMS: 'space' must be '3d' or '2d'", "INVALID_TELEMETRY_PARAMS")
 	var space: String = (raw_space as String).strip_edges().to_lower()
 	if space != "3d" and space != "2d":
-		if callback.is_valid():
-			callback.call(false, _make_error(ERR_INVALID_TELEMETRY_PARAMS, "INVALID_TELEMETRY_PARAMS: 'space' must be '3d' or '2d'", "INVALID_TELEMETRY_PARAMS"))
-		return
+		return _err_result(ERR_INVALID_TELEMETRY_PARAMS, "INVALID_TELEMETRY_PARAMS: 'space' must be '3d' or '2d'", "INVALID_TELEMETRY_PARAMS")
 
 	var raw_qtype: Variant = params.get("query_type", "")
 	if not (raw_qtype is String):
-		if callback.is_valid():
-			callback.call(false, _make_error(ERR_INVALID_TELEMETRY_PARAMS, "INVALID_TELEMETRY_PARAMS: 'query_type' is required", "INVALID_TELEMETRY_PARAMS"))
-		return
+		return _err_result(ERR_INVALID_TELEMETRY_PARAMS, "INVALID_TELEMETRY_PARAMS: 'query_type' is required", "INVALID_TELEMETRY_PARAMS")
 	var query_type: String = (raw_qtype as String).strip_edges().to_lower()
 	var valid_qtype: bool = (space == "3d" and (query_type == "raycast" or query_type == "sphere")) or (space == "2d" and (query_type == "raycast" or query_type == "circle"))
 	if not valid_qtype:
-		if callback.is_valid():
-			callback.call(false, _make_error(
-				ERR_INVALID_TELEMETRY_PARAMS,
-				"INVALID_TELEMETRY_PARAMS: Invalid query_type '%s' for space '%s'" % [query_type, space],
-				"INVALID_TELEMETRY_PARAMS"
-			))
-		return
+		return _err_result(
+			ERR_INVALID_TELEMETRY_PARAMS,
+			"INVALID_TELEMETRY_PARAMS: Invalid query_type '%s' for space '%s'" % [query_type, space],
+			"INVALID_TELEMETRY_PARAMS"
+		)
 
 	var parsed_origin: Dictionary = _parse_vector_for_space(params.get("origin", null), space)
 	if not bool(parsed_origin.get("ok", false)):
-		if callback.is_valid():
-			callback.call(false, _make_error(ERR_INVALID_TELEMETRY_PARAMS, "INVALID_TELEMETRY_PARAMS: Invalid 'origin' for %s query" % space, "INVALID_TELEMETRY_PARAMS"))
-		return
+		return _err_result(ERR_INVALID_TELEMETRY_PARAMS, "INVALID_TELEMETRY_PARAMS: Invalid 'origin' for %s query" % space, "INVALID_TELEMETRY_PARAMS")
 
 	var target_val: Variant = null
 	var radius_val: float = 0.0
 	if query_type == "raycast":
 		var parsed_target: Dictionary = _parse_vector_for_space(params.get("target", null), space)
 		if not bool(parsed_target.get("ok", false)):
-			if callback.is_valid():
-				callback.call(false, _make_error(ERR_INVALID_TELEMETRY_PARAMS, "INVALID_TELEMETRY_PARAMS: Invalid 'target' for %s raycast" % space, "INVALID_TELEMETRY_PARAMS"))
-			return
+			return _err_result(ERR_INVALID_TELEMETRY_PARAMS, "INVALID_TELEMETRY_PARAMS: Invalid 'target' for %s raycast" % space, "INVALID_TELEMETRY_PARAMS")
 		target_val = parsed_target["value"]
 	else:
 		var raw_radius: Variant = params.get("radius", null)
 		if not _is_finite_number(raw_radius) or float(raw_radius) <= 0.0:
-			if callback.is_valid():
-				callback.call(false, _make_error(ERR_INVALID_TELEMETRY_PARAMS, "INVALID_TELEMETRY_PARAMS: 'radius' must be a finite number > 0", "INVALID_TELEMETRY_PARAMS"))
-			return
+			return _err_result(ERR_INVALID_TELEMETRY_PARAMS, "INVALID_TELEMETRY_PARAMS: 'radius' must be a finite number > 0", "INVALID_TELEMETRY_PARAMS")
 		radius_val = float(raw_radius)
 
 	var raw_mask: Variant = params.get("collision_mask", DEFAULT_COLLISION_MASK)
 	if not _is_exact_int(raw_mask) or int(raw_mask) < 0:
-		if callback.is_valid():
-			callback.call(false, _make_error(ERR_INVALID_TELEMETRY_PARAMS, "INVALID_TELEMETRY_PARAMS: 'collision_mask' must be a non-negative integer", "INVALID_TELEMETRY_PARAMS"))
-		return
+		return _err_result(ERR_INVALID_TELEMETRY_PARAMS, "INVALID_TELEMETRY_PARAMS: 'collision_mask' must be a non-negative integer", "INVALID_TELEMETRY_PARAMS")
 	var collision_mask: int = int(raw_mask)
 
 	var exclude_paths: Array[String] = []
@@ -343,15 +651,13 @@ func request_physics_query(params: Dictionary, callback: Callable) -> void:
 				if not path_str.is_empty():
 					exclude_paths.append(path_str)
 	elif raw_exclude != null:
-		if callback.is_valid():
-			callback.call(false, _make_error(ERR_INVALID_TELEMETRY_PARAMS, "INVALID_TELEMETRY_PARAMS: 'exclude_paths' must be an array of strings", "INVALID_TELEMETRY_PARAMS"))
-		return
+		return _err_result(ERR_INVALID_TELEMETRY_PARAMS, "INVALID_TELEMETRY_PARAMS: 'exclude_paths' must be an array of strings", "INVALID_TELEMETRY_PARAMS")
 
 	var collide_with_areas: bool = _to_bool(params.get("collide_with_areas", false), false)
 	var collide_with_bodies: bool = _to_bool(params.get("collide_with_bodies", true), true)
 	var max_results: int = clampi(_to_int(params.get("max_results", DEFAULT_MAX_QUERY_RESULTS), DEFAULT_MAX_QUERY_RESULTS), 1, MAX_QUERY_RESULTS)
 
-	_pending_physics_queries.append({
+	return _ok_result({
 		"space": space,
 		"query_type": query_type,
 		"origin": parsed_origin["value"],
@@ -362,8 +668,34 @@ func request_physics_query(params: Dictionary, callback: Callable) -> void:
 		"collide_with_areas": collide_with_areas,
 		"collide_with_bodies": collide_with_bodies,
 		"max_results": max_results,
-		"callback": callback,
 	})
+
+
+func execute_physics_query_now(req: Dictionary) -> Dictionary:
+	var out: Dictionary = {"ok": false, "payload": {}}
+	var req_copy: Dictionary = req.duplicate(false)
+	req_copy["callback"] = func(ok: bool, payload: Dictionary) -> void:
+		out["ok"] = ok
+		out["payload"] = payload
+	_execute_physics_query(req_copy)
+	return out
+
+
+func request_physics_query(params: Dictionary, callback: Callable) -> void:
+	var tree: SceneTree = _get_tree()
+	if tree == null:
+		if callback.is_valid():
+			callback.call(false, _make_error(ERR_PHYSICS_UNAVAILABLE, "PHYSICS_UNAVAILABLE: SceneTree is unavailable", "PHYSICS_UNAVAILABLE"))
+		return
+
+	var parsed: Dictionary = parse_physics_query_params(params)
+	if not bool(parsed.get("ok", false)):
+		if callback.is_valid():
+			callback.call(false, parsed["error"] as Dictionary)
+		return
+	var req: Dictionary = parsed["result"] as Dictionary
+	req["callback"] = callback
+	_pending_physics_queries.append(req)
 
 
 func call_method(params: Dictionary) -> Dictionary:
@@ -384,11 +716,23 @@ func call_method(params: Dictionary) -> Dictionary:
 	if not (raw_path is String) or (raw_path as String).strip_edges().is_empty():
 		return _err_result(ERR_INVALID_TELEMETRY_PARAMS, "INVALID_TELEMETRY_PARAMS: 'node_path' must be a non-empty string", "INVALID_TELEMETRY_PARAMS")
 	var node_path: String = (raw_path as String).strip_edges()
+	if _is_internal_bridge_path(node_path):
+		return _err_result(
+			ERR_PERMISSION_DENIED,
+			"PERMISSION_DENIED: Calling methods on internal GodotLiveMCP runtime nodes is forbidden",
+			"PERMISSION_DENIED"
+		)
 
 	var raw_method: Variant = params.get("method", "")
 	if not (raw_method is String) or (raw_method as String).strip_edges().is_empty():
 		return _err_result(ERR_INVALID_TELEMETRY_PARAMS, "INVALID_TELEMETRY_PARAMS: 'method' must be a non-empty string", "INVALID_TELEMETRY_PARAMS")
 	var method_name: String = (raw_method as String).strip_edges()
+	if CALL_METHOD_DENYLIST.has(method_name):
+		return _err_result(
+			ERR_PERMISSION_DENIED,
+			"PERMISSION_DENIED: Method '%s' is blocked by security denylist" % method_name,
+			"PERMISSION_DENIED"
+		)
 
 	var raw_args: Variant = params.get("args", [])
 	if raw_args == null:
@@ -400,6 +744,12 @@ func call_method(params: Dictionary) -> Dictionary:
 	var node: Node = _resolve_node(tree, node_path)
 	if node == null:
 		return _err_result(ERR_NODE_NOT_FOUND, "NODE_NOT_FOUND: Node '%s' does not exist" % node_path, "NODE_NOT_FOUND")
+	if _is_internal_bridge_node(node):
+		return _err_result(
+			ERR_PERMISSION_DENIED,
+			"PERMISSION_DENIED: Calling methods on internal GodotLiveMCP runtime nodes is forbidden",
+			"PERMISSION_DENIED"
+		)
 
 	if not node.has_method(method_name):
 		return _err_result(
@@ -435,12 +785,18 @@ func _flush_deferred_snapshots() -> void:
 		var payload: Dictionary = _collect_snapshot(
 			tree,
 			bool(snap_req.get("include_performance", true)),
-			bool(snap_req.get("include_custom", true))
+			bool(snap_req.get("include_custom", true)),
+			snap_req.get("compiled_track", []) as Array[Dictionary]
 		)
 		cb.call(true, payload)
 
 
-func _collect_snapshot(tree: SceneTree, include_performance: bool, include_custom: bool) -> Dictionary:
+func _collect_snapshot(
+	tree: SceneTree,
+	include_performance: bool,
+	include_custom: bool,
+	compiled_track: Array = []
+) -> Dictionary:
 	var perf_out: Dictionary = {}
 	if include_performance:
 		perf_out["FPS"] = _safe_float(Performance.get_monitor(Performance.TIME_FPS))
@@ -476,13 +832,35 @@ func _collect_snapshot(tree: SceneTree, include_performance: bool, include_custo
 			var raw_data: Variant = node.call("get_agent_telemetry")
 			custom_providers[node_key] = serialize_variant(raw_data, 0)
 
-	return {
-		"physics_tick": Engine.get_physics_frames(),
+	var engine_tick: int = Engine.get_physics_frames()
+	var sim_paused: bool = tree != null and tree.paused
+	var interp_enabled: bool = false
+	if tree != null and "physics_interpolation" in tree:
+		interp_enabled = bool(tree.get("physics_interpolation"))
+	var snap: Dictionary = {
+		"sim_tick": _get_sim_tick(),
+		"engine_physics_tick": engine_tick,
+		"physics_tick": engine_tick,
+		"render_frame": Engine.get_frames_drawn(),
+		"sim_paused": sim_paused,
+		"paused": sim_paused,
+		"physics_interpolation_enabled": interp_enabled,
+		"physics_interpolation_fraction": Engine.get_physics_interpolation_fraction(),
 		"timestamp_ms": SessionDiscovery.now_ms(),
 		"performance": perf_out,
 		"custom_monitors": custom_monitors,
 		"custom_providers": custom_providers,
 	}
+	if not compiled_track.is_empty():
+		var sampled: Dictionary = _sample_compiled_track_nodes(tree, compiled_track)
+		snap["tracked_nodes"] = sampled["tracked_nodes"]
+		var miss_nodes: Array = sampled["missing_nodes"] as Array
+		if not miss_nodes.is_empty():
+			snap["missing_nodes"] = miss_nodes
+		var miss_props: Dictionary = sampled["missing_properties"] as Dictionary
+		if not miss_props.is_empty():
+			snap["missing_properties"] = miss_props
+	return snap
 
 
 func _execute_physics_query(req: Dictionary) -> void:
@@ -686,6 +1064,8 @@ func _traverse_scene_tree(
 			var child: Node = node.get_child(i)
 			if child == null or not is_instance_valid(child):
 				continue
+			if not bool(state.get("include_internal", false)) and _is_internal_bridge_node(child):
+				continue
 			var child_entry: Variant = _traverse_scene_tree(child, depth + 1, max_depth, max_nodes, class_filter, group_filter, state)
 			if child_entry is Dictionary:
 				child_entries.append(child_entry as Dictionary)
@@ -693,18 +1073,29 @@ func _traverse_scene_tree(
 	if has_filter and not self_matches and child_entries.is_empty():
 		return null
 
-	return {
+	var groups: Array[String] = _get_public_groups(node)
+	var vis: Variant = _get_node_visibility(node)
+	var entry: Dictionary = {
 		"name": String(node.name),
 		"path": String(node.get_path()) if node.is_inside_tree() else "",
 		"type": node.get_class(),
-		"groups": _get_public_groups(node),
-		"visible": _get_node_visibility(node),
 		"child_count": node.get_child_count(),
-		"children": child_entries,
 	}
+	if bool(state.get("compact", false)):
+		if not groups.is_empty():
+			entry["groups"] = groups
+		if vis != null:
+			entry["visible"] = vis
+		if not child_entries.is_empty():
+			entry["children"] = child_entries
+	else:
+		entry["groups"] = groups
+		entry["visible"] = vis
+		entry["children"] = child_entries
+	return entry
 
 
-func _populate_default_properties(node: Node, out: Dictionary, object_depth: int = 0) -> void:
+func _populate_default_properties(node: Node, out: Dictionary, object_depth: int = 0, scope: String = "script") -> void:
 	var priority_names: Array[String] = []
 	if node is Node3D:
 		priority_names.append_array(["position", "rotation_degrees", "scale", "global_position", "global_transform", "visible"])
@@ -714,6 +1105,8 @@ func _populate_default_properties(node: Node, out: Dictionary, object_depth: int
 		priority_names.append_array(["position", "size", "global_position", "visible"])
 	if node is CharacterBody3D or node is CharacterBody2D:
 		priority_names.append("velocity")
+	elif node is RigidBody3D or node is RigidBody2D:
+		priority_names.append_array(["linear_velocity", "angular_velocity", "sleeping"])
 
 	for prop_name: String in priority_names:
 		if out.size() >= MAX_COLLECTION_ITEMS:
@@ -721,6 +1114,10 @@ func _populate_default_properties(node: Node, out: Dictionary, object_depth: int
 		if prop_name in node:
 			out[prop_name] = serialize_variant(node.get(prop_name), 0, object_depth, {})
 
+	if scope == "transform":
+		return
+
+	var include_editor: bool = (scope == "all")
 	var prop_infos: Array[Dictionary] = node.get_property_list()
 	var omitted: int = 0
 	for info: Dictionary in prop_infos:
@@ -732,7 +1129,8 @@ func _populate_default_properties(node: Node, out: Dictionary, object_depth: int
 			continue
 		if (usage & PROPERTY_USAGE_CATEGORY) != 0 or (usage & PROPERTY_USAGE_GROUP) != 0 or (usage & PROPERTY_USAGE_SUBGROUP) != 0:
 			continue
-		var is_interesting: bool = (usage & PROPERTY_USAGE_SCRIPT_VARIABLE) != 0 or (usage & PROPERTY_USAGE_EDITOR) != 0
+		var is_script_var: bool = (usage & PROPERTY_USAGE_SCRIPT_VARIABLE) != 0
+		var is_interesting: bool = is_script_var or (include_editor and (usage & PROPERTY_USAGE_EDITOR) != 0)
 		if not is_interesting:
 			continue
 		if out.size() >= MAX_COLLECTION_ITEMS:
@@ -1060,13 +1458,45 @@ static func _serialize_object_properties(
 static func _object_has_property(obj: Object, prop_name: String) -> bool:
 	if obj == null or not is_instance_valid(obj):
 		return false
-	for info: Dictionary in obj.get_property_list():
-		if str(info.get("name", "")) == prop_name:
+	var script_val: Variant = obj.get_script()
+	var cache_key: String = obj.get_class()
+	if script_val is Script:
+		cache_key = "%s#%d" % [cache_key, (script_val as Script).get_instance_id()]
+	var prop_set: Dictionary = {}
+	if _prop_list_cache.has(cache_key):
+		prop_set = _prop_list_cache[cache_key] as Dictionary
+	else:
+		if _prop_list_cache.size() >= MAX_PROP_CACHE_ENTRIES:
+			_prop_list_cache.clear()
+		for info: Dictionary in obj.get_property_list():
+			var pname: String = str(info.get("name", ""))
+			if pname.is_empty():
+				continue
 			var usage: int = int(info.get("usage", 0))
 			if (usage & PROPERTY_USAGE_CATEGORY) != 0 or (usage & PROPERTY_USAGE_GROUP) != 0 or (usage & PROPERTY_USAGE_SUBGROUP) != 0:
 				continue
-			return true
-	return false
+			prop_set[pname] = true
+		_prop_list_cache[cache_key] = prop_set
+	if prop_set.has(prop_name):
+		return true
+	return prop_name in obj and not obj.has_method(prop_name)
+
+
+static func _try_readonly_getter(obj: Object, method_name: String) -> Dictionary:
+	if obj == null or not is_instance_valid(obj):
+		return {"found": false, "value": null}
+	if not SAFE_READONLY_GETTERS.has(method_name) or not obj.has_method(method_name):
+		return {"found": false, "value": null}
+	var ret: Variant = obj.call(method_name)
+	if method_name == "get_overlapping_bodies" or method_name == "get_overlapping_areas":
+		if ret is Array:
+			var paths: Array[String] = []
+			for item: Variant in (ret as Array):
+				if item is Node and is_instance_valid(item):
+					var n: Node = item as Node
+					paths.append(String(n.get_path()) if n.is_inside_tree() else String(n.name))
+			return {"found": true, "value": paths}
+	return {"found": true, "value": ret}
 
 
 static func _parse_property_path(expr: String) -> Array[Dictionary]:
@@ -1101,10 +1531,15 @@ static func _parse_property_path(expr: String) -> Array[Dictionary]:
 
 static func _resolve_property_path(root: Variant, expr: String) -> Dictionary:
 	var tokens: Array[Dictionary] = _parse_property_path(expr)
+	return _resolve_compiled_tokens(root, tokens)
+
+
+static func _resolve_compiled_tokens(root: Variant, tokens: Array) -> Dictionary:
 	if tokens.is_empty():
 		return {"found": false, "value": null}
 	var cur: Variant = root
-	for tok: Dictionary in tokens:
+	for tok_v: Variant in tokens:
+		var tok: Dictionary = tok_v as Dictionary
 		var kind: String = str(tok["kind"])
 		if kind == "index":
 			var raw_idx: String = str(tok["raw"])
@@ -1171,9 +1606,7 @@ static func _step_field_access(cur: Variant, fname: String) -> Dictionary:
 		var obj: Object = cur as Object
 		if _object_has_property(obj, fname):
 			return {"found": true, "value": obj.get(fname)}
-		if fname in obj and not obj.has_method(fname):
-			return {"found": true, "value": obj.get(fname)}
-		return {"found": false, "value": null}
+		return _try_readonly_getter(obj, fname)
 	if vt == TYPE_DICTIONARY:
 		var d: Dictionary = cur as Dictionary
 		if d.has(fname):
@@ -1611,3 +2044,29 @@ static func _make_error(code: int, message: String, rpc_code: String) -> Diction
 		"message": message,
 		"data": {"code": rpc_code},
 	}
+
+
+static func _is_internal_bridge_path(raw_path: String) -> bool:
+	var trimmed: String = raw_path.strip_edges().replace("\\", "/")
+	while trimmed.ends_with("/") and trimmed.length() > 1:
+		trimmed = trimmed.substr(0, trimmed.length() - 1)
+	if trimmed == INTERNAL_BRIDGE_ROOT or trimmed.begins_with(INTERNAL_BRIDGE_ROOT + "/"):
+		return true
+	if trimmed == "GodotLiveMCP" or trimmed.begins_with("GodotLiveMCP/"):
+		return true
+	return false
+
+
+func _is_internal_bridge_node(node: Node) -> bool:
+	if node == null or not is_instance_valid(node):
+		return false
+	if _owner != null and is_instance_valid(_owner):
+		if node == _owner or _owner.is_ancestor_of(node):
+			return true
+		var owner_parent: Node = _owner.get_parent()
+		if owner_parent != null and is_instance_valid(owner_parent) and String(owner_parent.name) == "GodotLiveMCP":
+			if node == owner_parent or owner_parent.is_ancestor_of(node):
+				return true
+	if node.is_inside_tree():
+		return _is_internal_bridge_path(String(node.get_path()))
+	return false

@@ -5,13 +5,16 @@ signal client_disconnected()
 
 const BIND_HOST: String = "127.0.0.1"
 const PROTOCOL_VERSION: int = 1
-const OUTBOUND_BUFFER_SIZE: int = 4194304
+const OUTBOUND_BUFFER_SIZE: int = 16777216
 const INBOUND_BUFFER_SIZE: int = 1048576
-const MAX_QUEUED_PACKETS: int = 64
+const MAX_QUEUED_PACKETS: int = 128
 const BACKPRESSURE_THRESHOLD_BYTES: int = 524288
 const AUTH_TIMEOUT_MS: int = 2000
 const CLOSE_GRACE_MS: int = 500
 const MAX_PENDING_PEERS: int = 16
+const AUTH_MAX_FAILS: int = 5
+const AUTH_COOLDOWN_BASE_MS: int = 2000
+const AUTH_COOLDOWN_MAX_MS: int = 10000
 
 const WS_CLOSE_AUTH_FAILED: int = 4001
 const WS_CLOSE_REPLACED: int = 4002
@@ -35,6 +38,9 @@ var _closing_peers: Array[Dictionary] = []
 var _active_peer: WebSocketPeer = null
 var _active_client_name: String = ""
 var _active_viewer_url: Variant = null
+var _active_supports_binary_rpc: bool = false
+var _auth_fail_count: int = 0
+var _auth_cooldown_until_ms: int = 0
 
 
 func start(preferred_port: int, expected_token: String, metadata_provider: Callable) -> int:
@@ -62,6 +68,7 @@ func stop() -> void:
 		_active_peer = null
 		_active_client_name = ""
 		_active_viewer_url = null
+		_active_supports_binary_rpc = false
 
 	for entry: Dictionary in _pending_peers:
 		var peer: WebSocketPeer = entry["peer"] as WebSocketPeer
@@ -78,6 +85,8 @@ func stop() -> void:
 	if _tcp_server.is_listening():
 		_tcp_server.stop()
 	_port = -1
+	_auth_fail_count = 0
+	_auth_cooldown_until_ms = 0
 
 
 func get_port() -> int:
@@ -90,6 +99,10 @@ func is_listening() -> bool:
 
 func has_active_client() -> bool:
 	return _active_peer != null and _active_peer.get_ready_state() == WebSocketPeer.STATE_OPEN
+
+
+func client_supports_binary_rpc() -> bool:
+	return has_active_client() and _active_supports_binary_rpc
 
 
 func can_send_frame() -> bool:
@@ -136,6 +149,17 @@ func send_gav1_packet(bytes: PackedByteArray) -> bool:
 	if not can_send_frame():
 		return false
 	var err: Error = _active_peer.send(bytes, WebSocketPeer.WRITE_MODE_BINARY)
+	if err == OK:
+		_active_peer.poll()
+	return err == OK
+
+
+func send_gav2_packet(bytes: PackedByteArray) -> bool:
+	if not has_active_client():
+		return false
+	var err: Error = _active_peer.send(bytes, WebSocketPeer.WRITE_MODE_BINARY)
+	if err == OK:
+		_active_peer.poll()
 	return err == OK
 
 
@@ -251,12 +275,32 @@ func _handle_pending_auth_packet(peer: WebSocketPeer, now_ms: int) -> bool:
 		_close_and_track(peer, WS_CLOSE_AUTH_FAILED, "Invalid auth params", now_ms)
 		return true
 
+	if now_ms < _auth_cooldown_until_ms:
+		var retry_ms: int = maxi(1, _auth_cooldown_until_ms - now_ms)
+		_send_error_to_peer(
+			peer,
+			req_id,
+			ERR_AUTH_FAILED,
+			"AUTH_RATE_LIMITED: Too many failed authentication attempts",
+			{"code": "AUTH_RATE_LIMITED", "retry_after_ms": retry_ms}
+		)
+		_close_and_track(peer, WS_CLOSE_AUTH_FAILED, "Auth rate limited", now_ms)
+		return true
+
 	var params: Dictionary = raw_params as Dictionary
 	var token_val: Variant = params.get("token", null)
 	if not (token_val is String) or not _tokens_equal(token_val as String, _expected_token):
+		_auth_fail_count += 1
+		if _auth_fail_count >= AUTH_MAX_FAILS:
+			var shift: int = mini(3, _auth_fail_count - AUTH_MAX_FAILS)
+			var cooldown_ms: int = mini(AUTH_COOLDOWN_MAX_MS, AUTH_COOLDOWN_BASE_MS * (1 << shift))
+			_auth_cooldown_until_ms = now_ms + cooldown_ms
 		_send_error_to_peer(peer, req_id, ERR_AUTH_FAILED, "AUTH_FAILED: Invalid session token", {"code": "AUTH_FAILED"})
 		_close_and_track(peer, WS_CLOSE_AUTH_FAILED, "Invalid token", now_ms)
 		return true
+
+	_auth_fail_count = 0
+	_auth_cooldown_until_ms = 0
 
 	var proto_val: Variant = params.get("protocol_version", PROTOCOL_VERSION)
 	if not _is_exact_int_value(proto_val) or int(proto_val) != PROTOCOL_VERSION:
@@ -284,12 +328,14 @@ func _handle_pending_auth_packet(peer: WebSocketPeer, now_ms: int) -> bool:
 		_active_peer = null
 		_active_client_name = ""
 		_active_viewer_url = null
+		_active_supports_binary_rpc = false
 		_close_and_track(old_peer, WS_CLOSE_REPLACED, "Session taken over", now_ms)
 		client_disconnected.emit()
 	elif _active_peer != null:
 		_active_peer = null
 		_active_client_name = ""
 		_active_viewer_url = null
+		_active_supports_binary_rpc = false
 		client_disconnected.emit()
 
 	var client_name_val: Variant = params.get("client_name", "unknown")
@@ -302,9 +348,13 @@ func _handle_pending_auth_packet(peer: WebSocketPeer, now_ms: int) -> bool:
 	if viewer_url_val is String and not (viewer_url_val as String).strip_edges().is_empty():
 		viewer_url = (viewer_url_val as String).strip_edges()
 
+	var supports_bin_val: Variant = params.get("supports_binary_rpc_frames", false)
+	var supports_bin: bool = (supports_bin_val is bool) and (supports_bin_val as bool)
+
 	_active_peer = peer
 	_active_client_name = client_name
 	_active_viewer_url = viewer_url
+	_active_supports_binary_rpc = supports_bin
 
 	var result: Dictionary = {"authenticated": true}
 	if _metadata_provider.is_valid():
@@ -332,6 +382,7 @@ func _poll_active_peer() -> void:
 		_active_peer = null
 		_active_client_name = ""
 		_active_viewer_url = null
+		_active_supports_binary_rpc = false
 		client_disconnected.emit()
 		return
 
@@ -425,6 +476,8 @@ func _send_json_to_peer(peer: WebSocketPeer, payload: Dictionary) -> bool:
 	if state != WebSocketPeer.STATE_OPEN:
 		return false
 	var err: Error = peer.send_text(JSON.stringify(payload))
+	if err == OK:
+		peer.poll()
 	return err == OK
 
 
