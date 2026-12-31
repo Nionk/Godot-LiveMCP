@@ -106,6 +106,7 @@
   var state = {
     ws: null,
     wsOpen: false,
+    authenticated: false,
     unauthorizedError: false,
     godotConnected: false,
     reconnecting: false,
@@ -264,7 +265,7 @@
     var badgeState = "connecting";
     var badgeText = "CONNECTING";
 
-    if (!token || state.unauthorizedError) {
+    if (state.unauthorizedError) {
       badgeState = "error";
       badgeText = "DISCONNECTED";
     } else if (state.reconnecting) {
@@ -326,14 +327,14 @@
         showStageNotice("HEADLESS_RENDERING_UNAVAILABLE: Launch without headless mode for live video.");
       } else if (!hasFrame) {
         els.stageEmpty.hidden = false;
-        if (!token) {
-          els.stageHeading.textContent = "Viewer token required";
-          els.stageSubtitle.textContent = "Open this viewer through godot_open_viewer or the Godot Editor dock.";
-          showStageNotice("Missing viewer token in URL.");
-        } else if (state.unauthorizedError) {
+        if (state.unauthorizedError) {
           els.stageHeading.textContent = "Session unauthorized";
           els.stageSubtitle.textContent = "Reopen this viewer from godot_open_viewer or the Godot Editor dock.";
           showStageNotice("Unauthorized session token. Reopen the viewer from MCP.");
+        } else if (!token && !state.authenticated && !state.wsOpen) {
+          els.stageHeading.textContent = "Connecting to viewer";
+          els.stageSubtitle.textContent = "Authenticating with the local Live Web Viewer session.";
+          showStageNotice("");
         } else if (state.godotConnected) {
           els.stageHeading.textContent = "Starting stream";
           els.stageSubtitle.textContent = "Waiting for the first encoded GAV1 viewport frame from Godot.";
@@ -807,16 +808,21 @@
   }
 
   function downloadSnapshot() {
-    if (!token) {
-      showToast("Viewer token required for snapshot", true);
+    if (!token && !state.authenticated) {
+      showToast("Viewer authentication required for snapshot", true);
       return;
     }
     if (els.btnSnapshot) {
       els.btnSnapshot.setAttribute("aria-busy", "true");
     }
+    var snapHeaders = {};
+    if (token) {
+      snapHeaders.Authorization = "Bearer " + token;
+    }
     fetch("/api/snapshot", {
       method: "GET",
-      headers: { Authorization: "Bearer " + token }
+      credentials: "same-origin",
+      headers: snapHeaders
     })
       .then(function (resp) {
         if (!resp.ok) {
@@ -839,19 +845,21 @@
   }
 
   function exportRecordedClip() {
-    if (!token) {
-      showToast("Viewer token required for clip export", true);
+    if (!token && !state.authenticated) {
+      showToast("Viewer authentication required for clip export", true);
       return;
     }
     if (els.btnRecord) {
       els.btnRecord.setAttribute("aria-busy", "true");
     }
+    var clipHeaders = { "Content-Type": "application/json" };
+    if (token) {
+      clipHeaders.Authorization = "Bearer " + token;
+    }
     fetch("/api/clip", {
       method: "POST",
-      headers: {
-        Authorization: "Bearer " + token,
-        "Content-Type": "application/json"
-      },
+      credentials: "same-origin",
+      headers: clipHeaders,
       body: JSON.stringify({
         format: "webp",
         fps: state.clipFps,
@@ -1673,7 +1681,10 @@
   }
 
   function scheduleReconnect() {
-    if (!token || state.reconnectTimer) {
+    if (state.unauthorizedError || state.reconnectTimer) {
+      return;
+    }
+    if (!token && !state.authenticated) {
       return;
     }
     var delay = state.reconnectDelay;
@@ -1685,7 +1696,7 @@
   }
 
   function connect() {
-    if (!token) {
+    if (state.unauthorizedError) {
       updateStatusUi();
       return;
     }
@@ -1716,6 +1727,7 @@
       }
       if (msg.type === "auth_ok") {
         state.wsOpen = true;
+        state.authenticated = true;
         state.unauthorizedError = false;
         state.reconnecting = false;
         state.reconnectDelay = RECONNECT_MIN_DELAY;
@@ -1803,7 +1815,7 @@
   updateViewControlsUi();
   updateStatusUi();
 
-  if (token && window.location.protocol !== "file:") {
+  if (window.location.protocol !== "file:") {
     connect();
   }
 })();

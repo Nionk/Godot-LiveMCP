@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import inspect
 import logging
 import os
@@ -13,7 +14,14 @@ from typing import Any, Callable
 
 import aiohttp
 
-from godot_livemcp.config import ServerConfig, find_godot_binary, generate_token
+from godot_livemcp.config import (
+    ServerConfig,
+    find_godot_binary,
+    generate_token,
+    validate_launch_extra_args,
+    validate_launch_scene,
+    verify_godot_binary,
+)
 from godot_livemcp.discovery import (
     SessionManifest,
     is_pid_alive,
@@ -22,9 +30,11 @@ from godot_livemcp.discovery import (
 )
 from godot_livemcp.frame_buffer import FrameRingBuffer
 from godot_livemcp.protocol import (
+    GAV2_MAGIC,
     MAX_FRAME_BYTES,
     ProtocolError,
     decode_gav1,
+    decode_gav2,
     make_jsonrpc_request,
     parse_jsonrpc_message,
 )
@@ -33,10 +43,13 @@ logger = logging.getLogger(__name__)
 
 PROTOCOL_VERSION = 1
 _WS_HOST = "127.0.0.1"
+_WS_HEARTBEAT_S = 5.0
 _MAX_PROCESS_LOGS = 500
 _BACKOFF_INITIAL_S = 0.25
 _BACKOFF_MAX_S = 2.0
 _GRACEFUL_STOP_TIMEOUT_S = 1.5
+_RPC_QUIT_TIMEOUT_S = 0.3
+_RPC_QUIT_WAIT_S = 0.35
 _FORCE_STOP_TIMEOUT_S = 3.0
 
 
@@ -134,15 +147,19 @@ class GodotSessionManager:
         self._reconnect_task: asyncio.Task[None] | None = None
 
         self._pending_rpcs: dict[int, asyncio.Future[dict[str, Any]]] = {}
+        self._pending_rpc_frames: dict[int, dict[int, bytes]] = {}
         self._next_req_id: int = 1
         self._stopping: bool = False
         self._connected: bool = False
         self._auto_reconnect: bool = True
         self._ever_connected: bool = False
+        self._last_crash_info: dict[str, Any] | None = None
+        self._last_rpc_timing: dict[str, Any] | None = None
 
         self._managed_proc: asyncio.subprocess.Process | None = None
         self._managed_wrapper_pid: int | None = None
         self._managed_godot_pid: int | None = None
+        self._managed_headless: bool = False
         self._launch_token: str | None = None
         self._stdout_task: asyncio.Task[None] | None = None
         self._stderr_task: asyncio.Task[None] | None = None
@@ -160,17 +177,79 @@ class GodotSessionManager:
         self._process_logs: deque[dict[str, Any]] = deque(maxlen=_MAX_PROCESS_LOGS)
         self._next_log_id: int = 1
 
+        # Optional multi-session pool keyed by named session_id.
+        self._pool: dict[str, GodotSessionManager] = {}
+        self._active_session_id: str | None = None
+
+    def _resolve_target(self, session_id: str | None = None) -> GodotSessionManager:
+        if session_id is not None:
+            sid = session_id.strip()
+            if sid in self._pool:
+                return self._pool[sid]
+            raise GodotClientError(f"Unknown session_id: {session_id!r}")
+        if self._active_session_id is not None and self._active_session_id in self._pool:
+            return self._pool[self._active_session_id]
+        return self
+
+    def list_managed_sessions(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for sid, child in self._pool.items():
+            info = child.session_info or {}
+            out.append(
+                {
+                    "session_id": sid,
+                    "active": sid == self._active_session_id,
+                    "connected": child.is_connected,
+                    "pid": child.managed_pid or info.get("pid"),
+                    "project_name": info.get("project_name", ""),
+                    "project_path": info.get("project_path", ""),
+                }
+            )
+        return out
+
+    def switch_session(self, session_id: str) -> dict[str, Any]:
+        sid = session_id.strip()
+        if sid not in self._pool:
+            raise GodotClientError(f"Unknown session_id: {session_id!r}")
+        self._active_session_id = sid
+        info = self._pool[sid].session_info or {"connected": self._pool[sid].is_connected}
+        info["session_id"] = sid
+        return info
+
     def set_frame_callback(self, cb: Callable[[bytes], Any] | None) -> None:
         self._on_frame = cb
+        for child in self._pool.values():
+            child.set_frame_callback(cb)
 
     def set_event_callback(self, cb: Callable[[dict[str, Any]], Any] | None) -> None:
         self._on_event = cb
+        for child in self._pool.values():
+            child.set_event_callback(cb)
 
     def set_viewer_url(self, url: str | None) -> None:
         self._viewer_url = url
+        for child in self._pool.values():
+            child.set_viewer_url(url)
+
+    @property
+    def last_crash_info(self) -> dict[str, Any] | None:
+        target = self._resolve_target()
+        if target is not self:
+            return target.last_crash_info
+        return dict(self._last_crash_info) if self._last_crash_info is not None else None
+
+    @property
+    def last_rpc_timing(self) -> dict[str, Any] | None:
+        target = self._resolve_target()
+        if target is not self:
+            return target.last_rpc_timing
+        return dict(self._last_rpc_timing) if self._last_rpc_timing is not None else None
 
     @property
     def is_connected(self) -> bool:
+        target = self._resolve_target()
+        if target is not self:
+            return target.is_connected
         return (
             self._connected
             and self._ws is not None
@@ -178,7 +257,17 @@ class GodotSessionManager:
         )
 
     @property
+    def active_session_token(self) -> str | None:
+        target = self._resolve_target()
+        if target is not self:
+            return target.active_session_token
+        return self._target_token
+
+    @property
     def managed_pid(self) -> int | None:
+        target = self._resolve_target()
+        if target is not self:
+            return target.managed_pid
         if self._managed_proc is None and self._managed_godot_pid is None:
             return None
         if self._managed_godot_pid is not None:
@@ -187,6 +276,9 @@ class GodotSessionManager:
 
     @property
     def session_info(self) -> dict[str, Any] | None:
+        target = self._resolve_target()
+        if target is not self:
+            return target.session_info
         if self._session_info is None:
             return None
         info = dict(self._session_info)
@@ -194,6 +286,9 @@ class GodotSessionManager:
         return info
 
     def get_process_logs(self, since_id: int = 0) -> list[dict[str, Any]]:
+        target = self._resolve_target()
+        if target is not self:
+            return target.get_process_logs(since_id=since_id)
         if since_id <= 0:
             return list(self._process_logs)
         return [entry for entry in self._process_logs if entry["id"] > since_id]
@@ -206,7 +301,39 @@ class GodotSessionManager:
         headless: bool = False,
         extra_args: list[str] | None = None,
         startup_timeout: float = 20.0,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
+        if session_id is not None and session_id.strip():
+            sid = session_id.strip()
+            existing = self._pool.get(sid)
+            if existing is not None:
+                await existing.stop(force_kill=False)
+            child = GodotSessionManager(
+                self._config,
+                self._frame_buffer,
+                on_event=self._on_event,
+                on_frame=self._on_frame,
+                client_name=self._client_name,
+            )
+            child.set_viewer_url(self._viewer_url)
+            try:
+                info = await child.launch(
+                    project_path=project_path,
+                    scene=scene,
+                    godot_path=godot_path,
+                    headless=headless,
+                    extra_args=extra_args,
+                    startup_timeout=startup_timeout,
+                )
+            except BaseException:
+                await child.stop(force_kill=True)
+                raise
+            self._pool[sid] = child
+            self._active_session_id = sid
+            info["session_id"] = sid
+            return info
+
+        self._active_session_id = None
         await self.stop(force_kill=False)
 
         resolved_project = Path(project_path).resolve()
@@ -216,6 +343,16 @@ class GodotSessionManager:
             raise GodotClientError(f"Project directory does not exist: {resolved_project}")
 
         bin_path = find_godot_binary(godot_path)
+        verify_godot_binary(bin_path)
+        try:
+            validated_scene = validate_launch_scene(scene)
+            validated_extra = validate_launch_extra_args(
+                extra_args,
+                allow_unsafe=self._config.allow_unsafe_launch_args,
+            )
+        except ValueError as exc:
+            raise GodotClientError(str(exc)) from exc
+
         token = generate_token()
         env = os.environ.copy()
         env.pop("GODOT_LIVEMCP_DISABLE", None)
@@ -225,15 +362,17 @@ class GodotSessionManager:
         cmd: list[str] = [str(bin_path), "--path", str(resolved_project)]
         if headless:
             cmd.append("--headless")
-        if scene:
-            cmd.append(scene)
-        if extra_args:
-            cmd.extend(extra_args)
+        if validated_scene:
+            cmd.append(validated_scene)
+        if validated_extra:
+            cmd.extend(validated_extra)
 
         self._process_logs.clear()
         self._next_log_id = 1
         self._stopping = False
         self._stream_enabled = False
+        self._last_crash_info = None
+        self._managed_headless = bool(headless)
 
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -285,7 +424,35 @@ class GodotSessionManager:
         token: str | None = None,
         force_takeover: bool = False,
         timeout: float = 10.0,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
+        if session_id is not None and session_id.strip():
+            sid = session_id.strip()
+            existing = self._pool.get(sid)
+            if existing is not None:
+                await existing.stop(force_kill=False)
+            child = GodotSessionManager(
+                self._config,
+                self._frame_buffer,
+                on_event=self._on_event,
+                on_frame=self._on_frame,
+                client_name=self._client_name,
+            )
+            child.set_viewer_url(self._viewer_url)
+            info = await child.connect(
+                project_path=project_path,
+                pid=pid,
+                port=port,
+                token=token,
+                force_takeover=force_takeover,
+                timeout=timeout,
+            )
+            self._pool[sid] = child
+            self._active_session_id = sid
+            info["session_id"] = sid
+            return info
+
+        self._active_session_id = None
         await self.stop(force_kill=False)
 
         manifest: SessionManifest | None = None
@@ -316,9 +483,11 @@ class GodotSessionManager:
 
         self._stopping = False
         self._stream_enabled = False
+        self._last_crash_info = None
         self._managed_proc = None
         self._managed_wrapper_pid = None
         self._managed_godot_pid = None
+        self._managed_headless = False
         self._launch_token = None
         self._external_pid = manifest.pid if manifest is not None else pid
         self._target_project_path = (
@@ -334,7 +503,46 @@ class GodotSessionManager:
             timeout=timeout,
         )
 
-    async def stop(self, force_kill: bool = False) -> dict[str, Any]:
+    async def stop(
+        self,
+        force_kill: bool = False,
+        *,
+        session_id: str | None = None,
+        stop_all: bool = False,
+    ) -> dict[str, Any]:
+        if stop_all:
+            stopped_ids: list[str] = []
+            for sid, child in list(self._pool.items()):
+                await child.stop(force_kill=force_kill)
+                stopped_ids.append(sid)
+            self._pool.clear()
+            self._active_session_id = None
+            base_res = await self._stop_self(force_kill=force_kill)
+            base_res["stopped_sessions"] = stopped_ids
+            return base_res
+
+        if session_id is not None and session_id.strip():
+            sid = session_id.strip()
+            child = self._pool.pop(sid, None)
+            if child is None:
+                raise GodotClientError(f"Unknown session_id: {session_id!r}")
+            res = await child.stop(force_kill=force_kill)
+            res["session_id"] = sid
+            if self._active_session_id == sid:
+                self._active_session_id = next(iter(self._pool), None)
+            return res
+
+        if self._active_session_id is not None and self._active_session_id in self._pool:
+            sid = self._active_session_id
+            child = self._pool.pop(sid)
+            self._active_session_id = next(iter(self._pool), None)
+            res = await child.stop(force_kill=force_kill)
+            res["session_id"] = sid
+            return res
+
+        return await self._stop_self(force_kill=force_kill)
+
+    async def _stop_self(self, force_kill: bool = False) -> dict[str, Any]:
         self._stopping = True
         self._stream_enabled = False
 
@@ -347,27 +555,36 @@ class GodotSessionManager:
             except (asyncio.CancelledError, Exception):
                 pass
 
-        await self._close_transport()
-
         had_managed = (
             self._managed_proc is not None
             or self._managed_godot_pid is not None
             or self._managed_wrapper_pid is not None
         )
-        managed_pid = self.managed_pid
+        managed_pid = self._managed_godot_pid or self._managed_wrapper_pid
         external_pid = self._external_pid
-        killed = False
 
+        # Fast graceful exit for managed sessions via authenticated app.quit RPC (avoids 1.5s taskkill stall).
+        if had_managed and not force_kill and self._connected and self._ws is not None and not self._ws.closed:
+            try:
+                await self._rpc_self("app.quit", {}, timeout=_RPC_QUIT_TIMEOUT_S)
+            except Exception:
+                pass
+            quit_pids = [p for p in (self._managed_godot_pid, self._managed_wrapper_pid) if p and p > 0]
+            if quit_pids:
+                await _wait_for_pids_exit(quit_pids, _RPC_QUIT_WAIT_S)
+
+        await self._close_transport()
+
+        killed = False
         if had_managed:
-            await self._terminate_managed_process(force_kill=force_kill)
-            killed = True
-        elif force_kill and external_pid is not None and is_pid_alive(external_pid):
-            await self._terminate_pids([external_pid], force_kill=True)
+            effective_force = force_kill or (self._managed_headless and _is_windows())
+            await self._terminate_managed_process(force_kill=effective_force)
             killed = True
 
         self._managed_proc = None
         self._managed_wrapper_pid = None
         self._managed_godot_pid = None
+        self._managed_headless = False
         self._launch_token = None
         self._external_pid = None
         self._target_port = None
@@ -380,17 +597,53 @@ class GodotSessionManager:
             "stopped": True,
             "killed": killed,
             "managed": had_managed,
+            "owned": had_managed,
             "pid": managed_pid if had_managed else external_pid,
             "connected": False,
         }
+
+    async def rpc_with_frames(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        timeout: float = 10.0,
+        *,
+        session_id: str | None = None,
+    ) -> tuple[dict[str, Any], dict[int, bytes]]:
+        target = self._resolve_target(session_id)
+        return await target._rpc_self(method, params, timeout=timeout)
 
     async def rpc(
         self,
         method: str,
         params: dict[str, Any] | None = None,
         timeout: float = 10.0,
+        *,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
-        if not self.is_connected or self._ws is None:
+        result, frames_by_slot = await self.rpc_with_frames(
+            method,
+            params,
+            timeout=timeout,
+            session_id=session_id,
+        )
+        if frames_by_slot:
+            _rehydrate_binary_frames_base64(result, frames_by_slot)
+        return result
+
+    async def _rpc_self(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        timeout: float = 10.0,
+    ) -> tuple[dict[str, Any], dict[int, bytes]]:
+        crash = self._detect_managed_crash()
+        if crash is not None:
+            raise GodotClientError(_format_crash_error(crash))
+
+        if not (self._connected and self._ws is not None and not self._ws.closed):
+            if self._last_crash_info is not None:
+                raise GodotClientError(_format_crash_error(self._last_crash_info))
             raise GodotClientError("Not connected to a Godot session")
 
         req_id = self._allocate_req_id()
@@ -399,17 +652,88 @@ class GodotSessionManager:
         future: asyncio.Future[dict[str, Any]] = loop.create_future()
         self._pending_rpcs[req_id] = future
 
+        t_start = time.perf_counter()
         try:
             await self._ws.send_str(payload)
-            return await asyncio.wait_for(future, timeout=timeout)
+            t_sent = time.perf_counter()
+            res = await asyncio.wait_for(future, timeout=timeout)
+            t_done = time.perf_counter()
+            frames_by_slot = self._pending_rpc_frames.pop(req_id, {})
+            self._last_rpc_timing = {
+                "method": method,
+                "ws_send_ms": round((t_sent - t_start) * 1000.0, 2),
+                "godot_rtt_ms": round((t_done - t_sent) * 1000.0, 2),
+                "total_ms": round((t_done - t_start) * 1000.0, 2),
+                "binary_frames": len(frames_by_slot),
+            }
+            return res, frames_by_slot
         except asyncio.TimeoutError as exc:
             self._pending_rpcs.pop(req_id, None)
+            self._pending_rpc_frames.pop(req_id, None)
+            crash_now = self._detect_managed_crash()
+            if crash_now is not None:
+                raise GodotClientError(_format_crash_error(crash_now)) from exc
+
+            # Auto-cancel in-flight input/time commands so Godot never stays stuck in INPUT_BUSY / held keys.
+            if method.startswith("input.") or method == "time.control":
+                await self._best_effort_cancel_after_timeout(method)
+
+            pid = self._managed_godot_pid or self._external_pid
+            diag = ""
+            if pid is not None and not is_pid_alive(pid):
+                diag = f" (process PID {pid} is no longer running)"
+            elif pid is not None:
+                diag = f" (GODOT_HUNG_OR_DEBUGGER_PAUSED: PID {pid} is alive but did not respond)"
             raise GodotClientError(
-                f"RPC '{method}' timed out after {timeout:.2f}s"
+                f"RPC '{method}' timed out after {timeout:.2f}s{diag}"
             ) from exc
         except Exception:
             self._pending_rpcs.pop(req_id, None)
+            self._pending_rpc_frames.pop(req_id, None)
             raise
+
+    async def _best_effort_cancel_after_timeout(self, timed_out_method: str) -> None:
+        if self._ws is None or self._ws.closed:
+            return
+        cancel_method = "input.cancel_all" if timed_out_method.startswith("input.") else "time.control"
+        cancel_params: dict[str, Any] = {} if cancel_method == "input.cancel_all" else {"command": "pause"}
+        cancel_id = self._allocate_req_id()
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        self._pending_rpcs[cancel_id] = fut
+        try:
+            await self._ws.send_str(make_jsonrpc_request(cancel_id, cancel_method, cancel_params))
+            await asyncio.wait_for(fut, timeout=1.0)
+        except Exception:
+            self._pending_rpcs.pop(cancel_id, None)
+        finally:
+            self._pending_rpc_frames.pop(cancel_id, None)
+
+    def _detect_managed_crash(self) -> dict[str, Any] | None:
+        if self._stopping:
+            return None
+        if self._last_crash_info is not None:
+            return self._last_crash_info
+        proc = self._managed_proc
+        if proc is None:
+            return None
+        exit_code = proc.returncode
+        godot_pid = self._managed_godot_pid
+        godot_dead = godot_pid is not None and not is_pid_alive(godot_pid)
+        if exit_code is None and not godot_dead:
+            return None
+        stderr_tail = [
+            f"[{entry['stream']}] {entry['message']}"
+            for entry in list(self._process_logs)[-15:]
+        ]
+        self._last_crash_info = {
+            "code": "GODOT_CRASHED",
+            "pid": godot_pid or self._managed_wrapper_pid,
+            "exit_code": exit_code if exit_code is not None else -1,
+            "stderr_tail": stderr_tail,
+            "timestamp_ms": _now_ms(),
+        }
+        return self._last_crash_info
 
     async def set_stream_enabled(
         self,
@@ -417,6 +741,10 @@ class GodotSessionManager:
         fps: int | None = None,
         jpeg_quality: float | None = None,
     ) -> None:
+        target = self._resolve_target()
+        if target is not self:
+            await target.set_stream_enabled(enabled, fps=fps, jpeg_quality=jpeg_quality)
+            return
         self._stream_enabled = bool(enabled)
         if fps is not None:
             self._stream_fps = max(1, min(60, int(fps)))
@@ -446,6 +774,7 @@ class GodotSessionManager:
     ) -> SessionManifest:
         deadline = time.monotonic() + timeout
         exited_at: float | None = None
+        poll_delay = 0.01
         while time.monotonic() < deadline:
             sessions = list_live_sessions(prune_stale=True)
             for manifest in sessions:
@@ -464,7 +793,8 @@ class GodotSessionManager:
                         f"Godot exited before writing session manifest "
                         f"(returncode={proc.returncode}).\n{recent}"
                     )
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(poll_delay)
+            poll_delay = min(0.05, poll_delay * 1.4)
 
         recent = "\n".join(
             f"[{entry['stream']}] {entry['message']}"
@@ -490,7 +820,7 @@ class GodotSessionManager:
         try:
             ws = await session.ws_connect(
                 ws_url,
-                heartbeat=None,
+                heartbeat=_WS_HEARTBEAT_S,
                 max_msg_size=MAX_FRAME_BYTES,
             )
             req_id = self._allocate_req_id()
@@ -499,6 +829,7 @@ class GodotSessionManager:
                 "client_name": self._client_name,
                 "protocol_version": PROTOCOL_VERSION,
                 "force_takeover": bool(force_takeover),
+                "supports_binary_rpc_frames": True,
             }
             if self._viewer_url:
                 auth_params["viewer_url"] = self._viewer_url
@@ -609,6 +940,7 @@ class GodotSessionManager:
     def _fail_pending_rpcs(self, exc: Exception) -> None:
         pending = list(self._pending_rpcs.values())
         self._pending_rpcs.clear()
+        self._pending_rpc_frames.clear()
         for future in pending:
             if not future.done():
                 future.set_exception(exc)
@@ -618,6 +950,17 @@ class GodotSessionManager:
             async for msg in ws:
                 if msg.type == aiohttp.WSMsgType.BINARY:
                     raw = bytes(msg.data)
+                    if len(raw) >= 4 and raw[:4] == GAV2_MAGIC:
+                        try:
+                            rpc_frame = decode_gav2(raw)
+                        except ProtocolError as exc:
+                            logger.warning("Dropping corrupt GAV2 RPC frame: %s", exc)
+                            continue
+                        if rpc_frame.req_id in self._pending_rpcs:
+                            self._pending_rpc_frames.setdefault(rpc_frame.req_id, {})[
+                                rpc_frame.slot_index
+                            ] = rpc_frame.jpeg_bytes
+                        continue
                     try:
                         frame = decode_gav1(raw)
                     except ProtocolError as exc:
@@ -670,12 +1013,32 @@ class GodotSessionManager:
         finally:
             if self._ws is ws:
                 self._connected = False
-                self._fail_pending_rpcs(GodotClientError("WebSocket connection closed"))
-                if not self._stopping and self._auto_reconnect and self._ever_connected:
-                    if self._reconnect_task is None or self._reconnect_task.done():
-                        self._reconnect_task = asyncio.create_task(self._reconnect_loop())
+                if not self._stopping and self._managed_proc is not None and self._managed_proc.returncode is None:
+                    # Brief yield so asyncio reaps a just-killed managed process before starting reconnect.
+                    try:
+                        await asyncio.wait_for(self._managed_proc.wait(), timeout=0.08)
+                    except (asyncio.TimeoutError, Exception):
+                        pass
+                crash = self._detect_managed_crash()
+                if crash is not None:
+                    self._fail_pending_rpcs(GodotClientError(_format_crash_error(crash)))
+                    if self._on_event is not None:
+                        await self._invoke_callback(
+                            self._on_event,
+                            {
+                                "method": "event.connection_status",
+                                "params": {"status": "crashed", "crash": crash},
+                            },
+                        )
+                else:
+                    self._fail_pending_rpcs(GodotClientError("WebSocket connection closed"))
+                    if not self._stopping and self._auto_reconnect and self._ever_connected:
+                        if self._reconnect_task is None or self._reconnect_task.done():
+                            self._reconnect_task = asyncio.create_task(self._reconnect_loop())
 
     async def _reconnect_loop(self) -> None:
+        if self._detect_managed_crash() is not None:
+            return
         if self._on_event is not None:
             await self._invoke_callback(
                 self._on_event,
@@ -684,8 +1047,28 @@ class GodotSessionManager:
 
         delay = _BACKOFF_INITIAL_S
         while not self._stopping:
+            if self._detect_managed_crash() is not None:
+                if self._on_event is not None:
+                    await self._invoke_callback(
+                        self._on_event,
+                        {
+                            "method": "event.connection_status",
+                            "params": {"status": "crashed", "crash": self._last_crash_info},
+                        },
+                    )
+                return
             await asyncio.sleep(delay)
             if self._stopping:
+                return
+            if self._detect_managed_crash() is not None:
+                if self._on_event is not None:
+                    await self._invoke_callback(
+                        self._on_event,
+                        {
+                            "method": "event.connection_status",
+                            "params": {"status": "crashed", "crash": self._last_crash_info},
+                        },
+                    )
                 return
 
             candidate: SessionManifest | None = None
@@ -869,3 +1252,32 @@ class GodotSessionManager:
                 await result
         except Exception:
             logger.exception("Callback raised an exception")
+
+
+def _format_crash_error(crash: dict[str, Any]) -> str:
+    pid = crash.get("pid")
+    exit_code = crash.get("exit_code")
+    tail = crash.get("stderr_tail") or []
+    tail_str = "\n".join(str(line) for line in tail[-6:])
+    base = f"GODOT_CRASHED: Managed Godot process (pid={pid}) exited unexpectedly (exit_code={exit_code})"
+    return f"{base}\n{tail_str}" if tail_str else base
+
+
+def _rehydrate_binary_frames_base64(
+    result: dict[str, Any],
+    frames_by_slot: dict[int, bytes],
+) -> None:
+    def _fill(obj: Any) -> None:
+        if not isinstance(obj, dict):
+            return
+        slot = obj.get("binary_frame_slot")
+        if isinstance(slot, int) and slot in frames_by_slot and "jpeg_base64" not in obj:
+            obj["jpeg_base64"] = base64.b64encode(frames_by_slot[slot]).decode("ascii")
+
+    _fill(result)
+    if isinstance(result.get("frame"), dict):
+        _fill(result["frame"])
+    raw_frames = result.get("frames")
+    if isinstance(raw_frames, list):
+        for item in raw_frames:
+            _fill(item)

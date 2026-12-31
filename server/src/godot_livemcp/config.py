@@ -3,9 +3,10 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
-import sys
 import secrets
+import shutil
+import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -13,6 +14,54 @@ _VERSION_RE = re.compile(r"(?:^|[^0-9])v?(\d+)\.(\d+)(?:\.(\d+))?")
 _GODOT_BIN_ENV = "GODOT_BIN"
 _APP_DIR_NAME = "godot-livemcp"
 _CONFIG_FILENAME = "config.json"
+_DISALLOWED_BINARY_SUFFIXES = frozenset({
+    ".bat",
+    ".cmd",
+    ".ps1",
+    ".py",
+    ".pyw",
+    ".vbs",
+    ".vbe",
+    ".js",
+    ".jse",
+    ".wsf",
+    ".wsh",
+    ".sh",
+    ".bash",
+    ".zsh",
+    ".msi",
+    ".com",
+})
+_SAFE_LAUNCH_FLAGS_NO_VALUE = frozenset({
+    "--verbose",
+    "--debug-collisions",
+    "--debug-navigation",
+    "--debug-paths",
+    "--disable-render-loop",
+    "--single-window",
+    "--maximized",
+    "--fullscreen",
+    "--windowed",
+    "--always-on-top",
+    "--no-window",
+    "--headless",
+    "--quiet",
+})
+_SAFE_LAUNCH_FLAGS_WITH_VALUE = frozenset({
+    "--max-fps",
+    "--fixed-fps",
+    "--rendering-method",
+    "--rendering-driver",
+    "--display-driver",
+    "--audio-driver",
+    "--resolution",
+    "--position",
+    "--screen",
+    "--time-scale",
+    "--locale",
+    "--gpu-index",
+})
+_VERIFIED_GODOT_CACHE: dict[tuple[str, int, int], str] = {}
 
 
 class GodotNotFoundError(RuntimeError):
@@ -31,6 +80,7 @@ class ServerConfig:
     ring_buffer_max_bytes: int = 16 * 1024 * 1024
     clip_fps: int = 10
     clip_max_seconds: int = 10
+    allow_unsafe_launch_args: bool = False
 
 
 def _is_windows() -> bool:
@@ -215,6 +265,138 @@ def _read_cached_godot_path(config_dir: Path | None) -> Path | None:
     return None
 
 
+def _is_plausible_godot_binary_name(path: Path) -> bool:
+    name = path.name.lower()
+    if not name or "godot" not in name:
+        return False
+    if path.suffix.lower() in _DISALLOWED_BINARY_SUFFIXES:
+        return False
+    return True
+
+
+def verify_godot_binary(path: Path) -> str:
+    """Verify that `path` is an authentic Godot 4.4+ executable (cached by mtime/size)."""
+    if not path.is_file():
+        raise GodotNotFoundError(f"Godot executable does not exist: {path}")
+    if not _is_plausible_godot_binary_name(path):
+        raise GodotNotFoundError(
+            f"SECURITY_ERROR: Executable does not appear to be a Godot binary: {path}"
+        )
+    resolved = path.resolve()
+    try:
+        st = resolved.stat()
+        cache_key = (str(resolved), st.st_mtime_ns, st.st_size)
+    except OSError as exc:
+        raise GodotNotFoundError(f"Failed to stat Godot executable {path}: {exc}") from exc
+
+    cached = _VERIFIED_GODOT_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    try:
+        proc = subprocess.run(
+            [str(resolved), "--version"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise GodotNotFoundError(
+            f"Failed to verify Godot executable {resolved} via --version: {exc}"
+        ) from exc
+
+    output = f"{proc.stdout}\n{proc.stderr}".strip()
+    match = _VERSION_RE.search(output)
+    if proc.returncode != 0 or match is None:
+        raise GodotNotFoundError(
+            f"SECURITY_ERROR: Binary {resolved} failed Godot --version verification "
+            f"(rc={proc.returncode}, output={output[:120]!r})"
+        )
+    major = int(match.group(1))
+    minor = int(match.group(2))
+    if (major, minor) < (4, 4):
+        raise GodotNotFoundError(
+            f"Godot 4.4+ is required, but {resolved} reported version {output[:60]!r}"
+        )
+
+    version_str = output.splitlines()[0].strip() if output else f"{major}.{minor}"
+    _VERIFIED_GODOT_CACHE[cache_key] = version_str
+    return version_str
+
+
+def validate_launch_scene(scene: str | None) -> str | None:
+    """Validate optional launch scene as a safe res://*.tscn or res://*.scn path."""
+    if scene is None:
+        return None
+    trimmed = scene.strip()
+    if not trimmed:
+        return None
+    if not trimmed.startswith("res://"):
+        raise ValueError(
+            f"SECURITY_ERROR: 'scene' must start with 'res://' (got {scene!r})"
+        )
+    if "\\" in trimmed or ".." in trimmed or any(ord(ch) < 32 or ord(ch) == 127 for ch in trimmed):
+        raise ValueError(
+            f"SECURITY_ERROR: 'scene' contains forbidden path traversal or control characters: {scene!r}"
+        )
+    lower = trimmed.lower()
+    if not (lower.endswith(".tscn") or lower.endswith(".scn")):
+        raise ValueError(
+            f"SECURITY_ERROR: 'scene' must point to a .tscn or .scn file (got {scene!r})"
+        )
+    return trimmed
+
+
+def validate_launch_extra_args(
+    extra_args: list[str] | None,
+    *,
+    allow_unsafe: bool = False,
+) -> list[str]:
+    """Validate extra Godot CLI arguments against a strict safety allowlist."""
+    if not extra_args:
+        return []
+    cleaned = [str(arg) for arg in extra_args]
+    if allow_unsafe:
+        return cleaned
+
+    validated: list[str] = []
+    idx = 0
+    while idx < len(cleaned):
+        token = cleaned[idx]
+        if not token or any(ord(ch) < 32 or ord(ch) == 127 for ch in token):
+            raise ValueError(f"SECURITY_ERROR: Invalid control character in extra_args[{idx}]")
+        if "=" in token:
+            flag, val = token.split("=", 1)
+            if flag in _SAFE_LAUNCH_FLAGS_WITH_VALUE and val:
+                validated.append(token)
+                idx += 1
+                continue
+            raise ValueError(
+                f"SECURITY_ERROR: Disallowed launch argument {token!r}. "
+                "Only safe display/rendering/FPS flags are allowed unless --allow-unsafe-launch-args is set."
+            )
+        if token in _SAFE_LAUNCH_FLAGS_NO_VALUE:
+            validated.append(token)
+            idx += 1
+            continue
+        if token in _SAFE_LAUNCH_FLAGS_WITH_VALUE:
+            if idx + 1 >= len(cleaned) or cleaned[idx + 1].startswith("-"):
+                raise ValueError(f"SECURITY_ERROR: Launch flag {token!r} requires a value")
+            val_token = cleaned[idx + 1]
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in val_token):
+                raise ValueError(f"SECURITY_ERROR: Invalid control character in value for {token!r}")
+            validated.append(token)
+            validated.append(val_token)
+            idx += 2
+            continue
+        raise ValueError(
+            f"SECURITY_ERROR: Disallowed launch argument {token!r}. "
+            "Only safe display/rendering/FPS flags are allowed unless --allow-unsafe-launch-args is set."
+        )
+    return validated
+
+
 def find_godot_binary(
     explicit_path: str | None = None,
     config_dir: Path | None = None,
@@ -222,7 +404,7 @@ def find_godot_binary(
     """Locate a Godot 4.4+ binary using the documented discovery chain.
 
     Resolution order:
-      1. Explicit `explicit_path` argument (fails loudly if missing).
+      1. Explicit `explicit_path` argument (fails loudly if missing or non-Godot).
       2. `GODOT_BIN` environment variable (fails loudly if missing).
       3. Cached `config.json` in `config_dir` or default user config directory.
       4. `PATH` lookup and OS standard installation paths (preferring
@@ -231,6 +413,11 @@ def find_godot_binary(
     if explicit_path is not None and explicit_path.strip():
         candidate = Path(explicit_path.strip())
         if candidate.is_file():
+            if not _is_plausible_godot_binary_name(candidate):
+                raise GodotNotFoundError(
+                    f"SECURITY_ERROR: Explicit godot_path does not appear to be a Godot executable: {candidate}. "
+                    "Pass a valid Godot 4.4+ executable path or set GODOT_BIN."
+                )
             return candidate
         raise GodotNotFoundError(
             f"Explicit godot_path does not exist or is not a file: {candidate}. "

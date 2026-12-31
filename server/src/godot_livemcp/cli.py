@@ -48,6 +48,12 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional log file path (default: stderr only)",
     )
+    parser.add_argument(
+        "--allow-unsafe-launch-args",
+        action="store_true",
+        default=False,
+        help="Allow arbitrary extra_args in godot_launch (disables CLI flag allowlist)",
+    )
     return parser
 
 
@@ -70,6 +76,7 @@ async def _run_server(args: argparse.Namespace) -> None:
     config = ServerConfig(
         viewer_port=args.viewer_port,
         public_mjpg=bool(args.public_mjpg),
+        allow_unsafe_launch_args=bool(args.allow_unsafe_launch_args),
     )
     frame_buffer = FrameRingBuffer(
         max_frames=config.ring_buffer_frames,

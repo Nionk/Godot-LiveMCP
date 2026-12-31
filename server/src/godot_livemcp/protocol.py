@@ -8,6 +8,9 @@ from typing import Any
 GAV1_MAGIC = b"GAV1"
 GAV1_HEADER_STRUCT = struct.Struct("<4sIQQHHI")
 GAV1_HEADER_SIZE = GAV1_HEADER_STRUCT.size
+GAV2_MAGIC = b"GAV2"
+GAV2_HEADER_STRUCT = struct.Struct("<4sIIQQHHI")
+GAV2_HEADER_SIZE = GAV2_HEADER_STRUCT.size
 MAX_META_BYTES = 1 * 1024 * 1024
 MAX_FRAME_BYTES = 16 * 1024 * 1024
 
@@ -25,6 +28,20 @@ class Gav1Frame:
     """Decoded GAV1 binary frame carrying JPEG bytes and synchronized metadata."""
 
     frame_id: int
+    timestamp_ms: int
+    physics_tick: int
+    width: int
+    height: int
+    meta: dict[str, Any]
+    jpeg_bytes: bytes
+
+
+@dataclass(slots=True)
+class Gav2Frame:
+    """Decoded GAV2 binary RPC frame bound to (req_id, slot_index)."""
+
+    req_id: int
+    slot_index: int
     timestamp_ms: int
     physics_tick: int
     width: int
@@ -140,6 +157,116 @@ def decode_gav1(payload: bytes) -> Gav1Frame:
     jpeg_bytes = bytes(view[meta_end:])
     return Gav1Frame(
         frame_id=frame_id,
+        timestamp_ms=timestamp_ms,
+        physics_tick=physics_tick,
+        width=width,
+        height=height,
+        meta=meta,
+        jpeg_bytes=jpeg_bytes,
+    )
+
+
+def encode_gav2(frame: Gav2Frame) -> bytes:
+    """Encode a Gav2Frame into little-endian GAV2 binary wire format."""
+    if not isinstance(frame.meta, dict):
+        raise ProtocolError("GAV2 frame metadata must be a JSON object")
+    if not isinstance(frame.jpeg_bytes, (bytes, bytearray, memoryview)):
+        raise ProtocolError("GAV2 JPEG payload must be bytes-like")
+    jpeg_bytes = bytes(frame.jpeg_bytes)
+    if not jpeg_bytes:
+        raise ProtocolError("GAV2 JPEG payload must not be empty")
+
+    req_id = _require_uint(frame.req_id, _UINT32_MAX, "req_id")
+    slot_index = _require_uint(frame.slot_index, _UINT32_MAX, "slot_index")
+    timestamp_ms = _require_uint(frame.timestamp_ms, _UINT64_MAX, "timestamp_ms")
+    physics_tick = _require_uint(frame.physics_tick, _UINT64_MAX, "physics_tick")
+    width = _require_uint(frame.width, _UINT16_MAX, "width")
+    height = _require_uint(frame.height, _UINT16_MAX, "height")
+
+    try:
+        meta_bytes = json.dumps(
+            frame.meta, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise ProtocolError(f"GAV2 metadata is not JSON-serializable: {exc}") from exc
+
+    meta_len = len(meta_bytes)
+    if meta_len > MAX_META_BYTES:
+        raise ProtocolError(
+            f"GAV2 metadata exceeds maximum size ({meta_len} > {MAX_META_BYTES})"
+        )
+
+    total_len = GAV2_HEADER_SIZE + meta_len + len(jpeg_bytes)
+    if total_len > MAX_FRAME_BYTES:
+        raise ProtocolError(
+            f"GAV2 frame exceeds maximum size ({total_len} > {MAX_FRAME_BYTES})"
+        )
+
+    header = GAV2_HEADER_STRUCT.pack(
+        GAV2_MAGIC,
+        req_id,
+        slot_index,
+        timestamp_ms,
+        physics_tick,
+        width,
+        height,
+        meta_len,
+    )
+    return header + meta_bytes + jpeg_bytes
+
+
+def decode_gav2(payload: bytes) -> Gav2Frame:
+    """Decode and strictly validate a little-endian GAV2 binary RPC frame."""
+    if not isinstance(payload, (bytes, bytearray, memoryview)):
+        raise ProtocolError("GAV2 payload must be bytes-like")
+
+    view = memoryview(payload)
+    payload_len = len(view)
+    if payload_len < GAV2_HEADER_SIZE:
+        raise ProtocolError(
+            f"GAV2 payload too short: {payload_len} bytes (expected >= {GAV2_HEADER_SIZE})"
+        )
+    if payload_len > MAX_FRAME_BYTES:
+        raise ProtocolError(
+            f"GAV2 payload exceeds maximum size: {payload_len} bytes (max {MAX_FRAME_BYTES})"
+        )
+
+    magic, req_id, slot_index, timestamp_ms, physics_tick, width, height, meta_len = (
+        GAV2_HEADER_STRUCT.unpack_from(view, 0)
+    )
+    if magic != GAV2_MAGIC:
+        raise ProtocolError(f"Invalid GAV2 magic bytes: {magic!r}")
+    if meta_len > MAX_META_BYTES:
+        raise ProtocolError(
+            f"GAV2 metadata length exceeds limit: {meta_len} (max {MAX_META_BYTES})"
+        )
+
+    meta_end = GAV2_HEADER_SIZE + meta_len
+    if meta_end >= payload_len:
+        raise ProtocolError(
+            f"GAV2 frame truncated or missing JPEG payload "
+            f"(header+meta={meta_end}, payload={payload_len})"
+        )
+
+    meta: dict[str, Any] = {}
+    if meta_len > 0:
+        meta_raw = bytes(view[GAV2_HEADER_SIZE:meta_end])
+        try:
+            meta_text = meta_raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ProtocolError(f"GAV2 metadata is not valid UTF-8: {exc}") from exc
+        try:
+            parsed_meta = json.loads(meta_text)
+        except json.JSONDecodeError as exc:
+            raise ProtocolError(f"GAV2 metadata is not valid JSON: {exc}") from exc
+        if not isinstance(parsed_meta, dict):
+            raise ProtocolError("GAV2 metadata must decode to a JSON object")
+        meta = parsed_meta
+
+    jpeg_bytes = bytes(view[meta_end:])
+    return Gav2Frame(
+        req_id=req_id,
+        slot_index=slot_index,
         timestamp_ms=timestamp_ms,
         physics_tick=physics_tick,
         width=width,

@@ -14,8 +14,86 @@ _TILE_GUTTER = 4
 _BADGE_MARGIN = 8
 _BADGE_PAD_X = 6
 _BADGE_PAD_Y = 3
+_BADGE_FONT_SIZE = 14
 _DEFAULT_CONTACT_SHEET_FRAMES = 9
 _MAX_CONTACT_SHEET_FRAMES = 16
+
+
+def _load_badge_font(size: int = _BADGE_FONT_SIZE) -> ImageFont.ImageFont | ImageFont.FreeTypeFont:
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def format_tile_label(
+    idx: int,
+    frame: Gav1Frame,
+    t0_ms: int,
+    custom_label: str | None = None,
+) -> str:
+    """Format a contact-sheet tile label that always preserves sim_tick and +dt."""
+    meta = frame.meta if isinstance(frame.meta, dict) else {}
+    tick = int(meta.get("sim_tick", frame.physics_tick))
+    delta_s = (frame.timestamp_ms - t0_ms) / 1000.0
+    sign = "+" if delta_s >= 0 else ""
+    ts_part = f"t={tick} {sign}{delta_s:.2f}s"
+    if custom_label:
+        cleaned = custom_label.strip()
+        if cleaned:
+            if "t=" in cleaned and ("+0." in cleaned or "s" in cleaned.split()[-1]):
+                return cleaned
+            return f"{cleaned} | {ts_part}"
+    return f"#{idx + 1} {ts_part}"
+
+
+class SequenceFrameCache:
+    """Bounded LRU cache of recent sequence/burst full-resolution frames for frame inspection and clip export."""
+
+    def __init__(
+        self,
+        max_sequences: int = 8,
+        max_bytes: int = 16 * 1024 * 1024,
+    ) -> None:
+        self.max_sequences = max(1, int(max_sequences))
+        self.max_bytes = max(1, int(max_bytes))
+        self._entries: deque[tuple[str, list[Gav1Frame], list[str], int]] = deque()
+        self._total_bytes = 0
+
+    def store(
+        self,
+        frames: list[Gav1Frame],
+        labels: list[str] | None = None,
+        source: str = "sequence",
+    ) -> None:
+        if not frames:
+            return
+        copied_frames = list(frames)
+        copied_labels = list(labels) if labels is not None else [""] * len(copied_frames)
+        entry_bytes = sum(len(f.jpeg_bytes) for f in copied_frames)
+        self._entries.append((source, copied_frames, copied_labels, entry_bytes))
+        self._total_bytes += entry_bytes
+        while len(self._entries) > 1 and (
+            len(self._entries) > self.max_sequences or self._total_bytes > self.max_bytes
+        ):
+            _, _, _, evicted_bytes = self._entries.popleft()
+            self._total_bytes -= evicted_bytes
+
+    def latest(self) -> tuple[str, list[Gav1Frame], list[str]] | None:
+        if not self._entries:
+            return None
+        source, frames, labels, _ = self._entries[-1]
+        return source, frames, labels
+
+    def get_frame(self, index: int) -> tuple[Gav1Frame, str, int, str] | None:
+        latest_entry = self.latest()
+        if latest_entry is None:
+            return None
+        source, frames, labels = latest_entry
+        if index < 0 or index >= len(frames):
+            return None
+        label = labels[index] if index < len(labels) else ""
+        return frames[index], label, len(frames), source
 
 
 class FrameRingBuffer:
@@ -130,7 +208,7 @@ def stitch_contact_sheet(
     sheet_h = rows * tile_h + (rows + 1) * _TILE_GUTTER
     canvas = Image.new("RGB", (sheet_w, sheet_h), _SHEET_BG)
     draw = ImageDraw.Draw(canvas)
-    font = ImageFont.load_default()
+    font = _load_badge_font(_BADGE_FONT_SIZE)
     t0_ms = selected[0].timestamp_ms
 
     for idx, (frame, img) in enumerate(zip(selected, decoded)):
@@ -141,12 +219,12 @@ def stitch_contact_sheet(
         y = _TILE_GUTTER + row * (tile_h + _TILE_GUTTER)
         canvas.paste(tile, (x, y))
 
-        if selected_labels is not None and idx < len(selected_labels) and selected_labels[idx]:
-            label = selected_labels[idx]
-        else:
-            delta_s = (frame.timestamp_ms - t0_ms) / 1000.0
-            sign = "+" if delta_s >= 0 else ""
-            label = f"#{idx + 1} t={frame.physics_tick} {sign}{delta_s:.2f}s"
+        raw_custom = (
+            selected_labels[idx]
+            if selected_labels is not None and idx < len(selected_labels)
+            else None
+        )
+        label = format_tile_label(idx, frame, t0_ms, raw_custom)
 
         bbox = draw.textbbox((0, 0), label, font=font)
         text_w = bbox[2] - bbox[0]

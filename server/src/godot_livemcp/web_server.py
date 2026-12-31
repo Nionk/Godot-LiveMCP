@@ -3,12 +3,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import hashlib
 import hmac
 import json
 import logging
 import math
 import mimetypes
 import os
+import secrets
 import shutil
 import subprocess
 import time
@@ -38,6 +40,19 @@ _MAX_ACTIVITY_HISTORY = 100
 _MAX_LOG_HISTORY = 200
 _TELEMETRY_INITIAL_DELAY_S = 0.6
 _TELEMETRY_POLL_INTERVAL_S = 1.0
+_SESSION_COOKIE_NAME = "godot_livemcp_session"
+_LOGIN_CODE_TTL_S = 60.0
+_MAX_LOGIN_CODES = 16
+_MAX_SESSION_COOKIES = 32
+_VIEWER_CSP = (
+    "default-src 'self'; "
+    "img-src 'self' data: blob:; "
+    "connect-src 'self' ws://127.0.0.1:* ws://localhost:*; "
+    "style-src 'self' 'unsafe-inline'; "
+    "script-src 'self'; "
+    "object-src 'none'; "
+    "frame-ancestors 'none'"
+)
 _VIEWER_DIR = Path(__file__).resolve().parent / "viewer"
 _APP_BROWSER_CANDIDATES = (
     "chrome",
@@ -97,6 +112,8 @@ class ViewerWebServer:
         self._frame_buffer = frame_buffer
         self._pause_gate = pause_gate
         self._viewer_token = generate_token()
+        self._login_codes: dict[str, float] = {}
+        self._session_cookies: deque[str] = deque(maxlen=_MAX_SESSION_COOKIES)
         self._host = config.viewer_host or "127.0.0.1"
         self._port = 0
 
@@ -139,6 +156,27 @@ class ViewerWebServer:
         if self._port <= 0:
             return ""
         return f"http://127.0.0.1:{self._port}/?token={self._viewer_token}"
+
+    @property
+    def viewer_public_url(self) -> str:
+        if self._port <= 0:
+            return ""
+        return f"http://127.0.0.1:{self._port}/"
+
+    def issue_login_url(self) -> str:
+        """Issue a single-use short-lived localhost login URL (?code=...) without exposing viewer_token."""
+        if self._port <= 0:
+            return ""
+        now = time.monotonic()
+        expired = [code for code, exp in self._login_codes.items() if exp <= now]
+        for code in expired:
+            self._login_codes.pop(code, None)
+        while len(self._login_codes) >= _MAX_LOGIN_CODES:
+            oldest_key = next(iter(self._login_codes))
+            self._login_codes.pop(oldest_key, None)
+        code = secrets.token_hex(16)
+        self._login_codes[code] = now + _LOGIN_CODE_TTL_S
+        return f"http://127.0.0.1:{self._port}/?code={code}"
 
     @property
     def has_stream_clients(self) -> bool:
@@ -199,9 +237,9 @@ class ViewerWebServer:
 
         self._session.set_frame_callback(self.broadcast_frame)
         self._session.set_event_callback(self.broadcast_event)
-        self._session.set_viewer_url(self.viewer_url)
+        self._session.set_viewer_url(self.viewer_public_url)
         logger.info("Live Web Viewer listening on http://%s:%d/", self._host, self._port)
-        return self.viewer_url
+        return self.viewer_public_url
 
     async def stop(self) -> None:
         self._stopping = True
@@ -263,6 +301,7 @@ class ViewerWebServer:
         args_summary: str,
         duration_ms: float,
         status: str = "ok",
+        timing: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         entry: dict[str, Any] = {
             "id": self._next_activity_id,
@@ -272,6 +311,8 @@ class ViewerWebServer:
             "duration_ms": round(max(0.0, float(duration_ms)), 1),
             "status": str(status),
         }
+        if isinstance(timing, dict) and timing:
+            entry["timing"] = dict(timing)
         self._next_activity_id += 1
         self._activity_history.append(entry)
         self._enqueue_event({"method": "event.activity", "params": entry})
@@ -380,8 +421,8 @@ class ViewerWebServer:
         await self._safe_set_stream_enabled(desired)
 
     def open_in_browser(self) -> dict[str, Any]:
-        url = self.viewer_url
-        if not url:
+        public_url = self.viewer_public_url
+        if not public_url:
             return {
                 "opened": False,
                 "method": "none",
@@ -389,11 +430,12 @@ class ViewerWebServer:
                 "error": "Viewer web server is not running",
             }
 
+        login_url = self.issue_login_url()
         browser = _find_app_browser()
         if browser is not None:
             try:
                 subprocess.Popen(
-                    [str(browser), f"--app={url}"],
+                    [str(browser), f"--app={login_url}"],
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
@@ -402,16 +444,16 @@ class ViewerWebServer:
                     "opened": True,
                     "method": "app_window",
                     "browser": str(browser),
-                    "url": url,
+                    "url": public_url,
                 }
             except OSError as exc:
                 logger.warning("Failed to launch browser app window (%s): %s", browser, exc)
 
-        opened = bool(webbrowser.open(url, new=1))
+        opened = bool(webbrowser.open(login_url, new=1))
         return {
             "opened": opened,
             "method": "webbrowser",
-            "url": url,
+            "url": public_url,
         }
 
     def _extract_bound_port(self, site: web.TCPSite) -> int:
@@ -458,11 +500,69 @@ class ViewerWebServer:
             return False
         return hmac.compare_digest(candidate, self._viewer_token)
 
+    def _has_valid_session_cookie(self, request: web.Request) -> bool:
+        raw_cookie = request.cookies.get(_SESSION_COOKIE_NAME)
+        if not isinstance(raw_cookie, str) or not raw_cookie:
+            return False
+        for known in self._session_cookies:
+            if hmac.compare_digest(raw_cookie, known):
+                return True
+        return False
+
+    def _consume_login_code(self, candidate: str | None) -> bool:
+        if not isinstance(candidate, str) or not candidate:
+            return False
+        now = time.monotonic()
+        matched_key: str | None = None
+        for code, exp in list(self._login_codes.items()):
+            if exp <= now:
+                self._login_codes.pop(code, None)
+                continue
+            if hmac.compare_digest(candidate, code):
+                matched_key = code
+        if matched_key is None:
+            return False
+        self._login_codes.pop(matched_key, None)
+        return True
+
+    def _dock_auth_matches(self, candidate: str | None) -> bool:
+        if not isinstance(candidate, str) or not candidate:
+            return False
+        active_tok = getattr(self._session, "active_session_token", None)
+        if not isinstance(active_tok, str) or not active_tok:
+            return False
+        expected = hashlib.sha256(f"godot-livemcp-dock:{active_tok}".encode("utf-8")).hexdigest()
+        return hmac.compare_digest(candidate.strip().lower(), expected)
+
+    def _issue_session_cookie_redirect(self) -> web.Response:
+        session_cookie = secrets.token_hex(32)
+        self._session_cookies.append(session_cookie)
+        resp = web.Response(
+            status=302,
+            headers={
+                "Location": "/",
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+            },
+        )
+        resp.set_cookie(
+            _SESSION_COOKIE_NAME,
+            session_cookie,
+            httponly=True,
+            samesite="Strict",
+            path="/",
+        )
+        return resp
+
     def _check_http_auth(self, request: web.Request) -> web.Response | None:
         has_auth_header, bearer_token = self._extract_bearer_token(request)
         if has_auth_header:
             if not self._token_matches(bearer_token):
                 return web.json_response({"error": "Unauthorized"}, status=401)
+            return None
+
+        if self._has_valid_session_cookie(request):
             return None
 
         query_token = request.query.get("token")
@@ -475,6 +575,13 @@ class ViewerWebServer:
         if denied is not None:
             return denied
 
+        if "code" in request.query:
+            if self._consume_login_code(request.query.get("code")):
+                return self._issue_session_cookie_redirect()
+        elif "dock_auth" in request.query:
+            if self._dock_auth_matches(request.query.get("dock_auth")):
+                return self._issue_session_cookie_redirect()
+
         index_path = _VIEWER_DIR / "index.html"
         if not index_path.is_file():
             return web.json_response({"error": "Viewer asset not found"}, status=404)
@@ -485,6 +592,9 @@ class ViewerWebServer:
             headers={
                 "Cache-Control": "no-store",
                 "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": _VIEWER_CSP,
+                "X-Frame-Options": "DENY",
+                "Referrer-Policy": "no-referrer",
             },
         )
 
@@ -536,6 +646,8 @@ class ViewerWebServer:
         elif "token" in request.query:
             if not self._token_matches(request.query.get("token")):
                 return web.json_response({"error": "Unauthorized"}, status=401)
+            authenticated = True
+        elif self._has_valid_session_cookie(request):
             authenticated = True
 
         if not authenticated and request.headers.get("Upgrade", "").strip().lower() != "websocket":
@@ -934,17 +1046,26 @@ class ViewerWebServer:
             return web.json_response({"error": "No frame available"}, status=404)
 
         try:
-            result = await self._session.rpc("view.capture_once", timeout=5.0)
+            rpc_with_frames = getattr(self._session, "rpc_with_frames", None)
+            if callable(rpc_with_frames):
+                result, frames_by_slot = await rpc_with_frames("view.capture_once", None, timeout=5.0)
+            else:
+                result = await self._session.rpc("view.capture_once", timeout=5.0)
+                frames_by_slot = {}
         except (GodotClientError, GodotRpcError) as exc:
             return web.json_response({"error": str(exc)}, status=503)
 
-        jpeg_b64 = result.get("jpeg_base64")
-        if not isinstance(jpeg_b64, str) or not jpeg_b64:
-            return web.json_response({"error": "Godot returned empty snapshot"}, status=503)
-        try:
-            jpeg_bytes = base64.b64decode(jpeg_b64)
-        except (binascii.Error, ValueError):
-            return web.json_response({"error": "Godot returned invalid JPEG data"}, status=503)
+        slot = result.get("binary_frame_slot")
+        if isinstance(slot, int) and slot in frames_by_slot:
+            jpeg_bytes = frames_by_slot[slot]
+        else:
+            jpeg_b64 = result.get("jpeg_base64")
+            if not isinstance(jpeg_b64, str) or not jpeg_b64:
+                return web.json_response({"error": "Godot returned empty snapshot"}, status=503)
+            try:
+                jpeg_bytes = base64.b64decode(jpeg_b64)
+            except (binascii.Error, ValueError):
+                return web.json_response({"error": "Godot returned invalid JPEG data"}, status=503)
 
         return web.Response(
             body=jpeg_bytes,
