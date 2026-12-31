@@ -60,7 +60,7 @@
       <rect x="0" y="0" width="90" height="24" rx="6" fill="#181d25" stroke="#52565c" stroke-width="1" />
       <text x="45" y="16" text-anchor="middle" font-family="'Cascadia Code', ui-monospace, monospace" font-size="12" fill="#b4becc">Godot 4.4+</text>
       <rect x="100" y="0" width="66" height="24" rx="6" fill="#112b26" stroke="#18c897" stroke-width="1" />
-      <text x="133" y="16" text-anchor="middle" font-family="'Cascadia Code', ui-monospace, monospace" font-size="12" fill="#45e6b8">v0.2.0</text>
+      <text x="133" y="16" text-anchor="middle" font-family="'Cascadia Code', ui-monospace, monospace" font-size="12" fill="#45e6b8">v0.2.1</text>
     </g>
   </g>
 </svg>
