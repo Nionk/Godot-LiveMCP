@@ -226,7 +226,8 @@ async def test_ws_accepts_query_or_first_frame_auth_token() -> None:
     token = server.viewer_token
 
     try:
-        assert session.viewer_url == f"http://127.0.0.1:{server.port}/?token={token}"
+        assert session.viewer_url == f"http://127.0.0.1:{server.port}/"
+        assert server.viewer_token not in (session.viewer_url or "")
 
         async with aiohttp.ClientSession() as client:
             async with client.get(

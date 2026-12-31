@@ -41,6 +41,7 @@ REQUIRED_ADDON_FILES = (
     "addons/godot_livemcp/runtime/time_controller.gd",
     "addons/godot_livemcp/runtime/telemetry.gd",
     "addons/godot_livemcp/runtime/log_capture.gd",
+    "addons/godot_livemcp/runtime/watchpoint_engine.gd",
 )
 
 

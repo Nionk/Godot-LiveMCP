@@ -520,10 +520,17 @@ async def test_run_sequence_pause_after_and_kind_alias(
             f"World kept moving after pause_after=True: {p1} -> {p2}"
         )
 
-        # Running another sequence while paused must flag started_while_paused=True.
+        # Running another non-empty sequence while paused without auto_resume must raise SIM_PAUSED.
+        with pytest.raises(ToolError, match="SIM_PAUSED"):
+            await mcp.call_tool(
+                "godot_run_sequence",
+                {"steps": [{"type": "wait", "duration_ticks": 2}]},
+            )
+
+        # With auto_resume=True, it resumes cleanly and flags started_while_paused=True.
         seq2 = await mcp.call_tool(
             "godot_run_sequence",
-            {"steps": [{"type": "wait", "duration_ticks": 2}]},
+            {"steps": [{"type": "wait", "duration_ticks": 2}], "auto_resume": True, "pause_after": True},
         )
         summary2 = json.loads(_tool_blocks(seq2)[0].text)
         assert summary2["started_while_paused"] is True

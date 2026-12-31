@@ -964,7 +964,9 @@ async def test_open_in_browser_app_window_and_fallback(monkeypatch: pytest.Monke
         res_app = web_server.open_in_browser()
         assert res_app["opened"] is True
         assert res_app["method"] == "app_window"
-        assert launched and launched[0][1] == f"--app={web_server.viewer_url}"
+        assert res_app["url"] == web_server.viewer_public_url
+        assert launched and launched[0][1].startswith(f"--app={web_server.viewer_public_url}?code=")
+        assert web_server.viewer_token not in launched[0][1]
 
         opened_urls: list[str] = []
         monkeypatch.setattr("godot_livemcp.web_server._find_app_browser", lambda: None)
@@ -975,7 +977,10 @@ async def test_open_in_browser_app_window_and_fallback(monkeypatch: pytest.Monke
         res_fb = web_server.open_in_browser()
         assert res_fb["opened"] is True
         assert res_fb["method"] == "webbrowser"
-        assert opened_urls == [web_server.viewer_url]
+        assert res_fb["url"] == web_server.viewer_public_url
+        assert len(opened_urls) == 1
+        assert opened_urls[0].startswith(f"{web_server.viewer_public_url}?code=")
+        assert web_server.viewer_token not in opened_urls[0]
     finally:
         await web_server.stop()
 

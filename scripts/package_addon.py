@@ -28,6 +28,7 @@ REQUIRED_FILES = (
     f"{ADDON_PREFIX}runtime/time_controller.gd",
     f"{ADDON_PREFIX}runtime/telemetry.gd",
     f"{ADDON_PREFIX}runtime/log_capture.gd",
+    f"{ADDON_PREFIX}runtime/watchpoint_engine.gd",
 )
 
 FORBIDDEN_PARTS = {"__pycache__", ".git", ".pytest_cache", ".venv", ".godot"}

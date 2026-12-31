@@ -29,6 +29,7 @@ EXPECTED_MCP_TOOLS = {
     "godot_reload_scene",
     "godot_open_viewer",
     "godot_set_view",
+    "godot_observe",
     "godot_look",
     "godot_list_actions",
     "godot_input",
@@ -257,7 +258,9 @@ async def test_godot_capture_burst_returns_2x2_labeled_jpeg_contact_sheet(
         assert meta["cols"] == 2
         assert meta["rows"] == 2
         assert meta["grid"] == "2x2"
-        assert meta["paused"] is True
+        assert meta["agent_paused"] is True
+        assert meta["sim_paused"] is False
+        assert meta["paused"] is False
         assert len(meta["frames"]) == 4
         assert "jpeg_base64" not in blocks[1].text
 
@@ -357,7 +360,7 @@ async def test_godot_logs_4_4_fallback_and_all_18_tools_registered() -> None:
     tools = await mcp.list_tools()
     tool_names = {tool.name for tool in tools}
     assert tool_names == EXPECTED_MCP_TOOLS
-    assert len(tool_names) == 19
+    assert len(tool_names) == len(EXPECTED_MCP_TOOLS)
 
     # Disconnected fallback reads Companion process logs cleanly.
     res = await mcp.call_tool("godot_logs", {"since_id": 0, "level": "error", "limit": 10})
