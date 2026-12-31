@@ -9,9 +9,19 @@ When an MCP client connects, the server automatically sends built-in `instructio
 - **Godot 4.4+** with `addons/godot_livemcp/` installed and enabled under **Project > Project Settings > Plugins**.
 - **Python 3.12+** and [`uv`](https://docs.astral.sh/uv/) (`uvx` is bundled with `uv`).
 
-## Quickest Setup: Direct from GitHub via `uvx` (Works Today, No PyPI Required)
+## Recommended Fast Startup: Persistent Install via `uv tool install`
 
-Use `uvx --from git+https://github.com/Nionk/Godot-LiveMCP.git godot-livemcp` right now without cloning the repository or waiting for a PyPI release.
+For fast MCP startup (`< 1-2 s` instead of `20-40 s` cold git clone/build when invoking `uvx --from git+...` on a cold cache), install `godot-livemcp` once as a persistent `uv` tool:
+
+```powershell
+uv tool install git+https://github.com/Nionk/Godot-LiveMCP.git
+```
+
+Then configure your MCP client to invoke `"command": "godot-livemcp"` with `"args": []`.
+
+## Quickest Setup: Direct from GitHub via `uvx` (No Pre-Install Required)
+
+If you prefer zero pre-installation (accepting a one-time cold-start download/build delay on first run), use `uvx --from git+https://github.com/Nionk/Godot-LiveMCP.git godot-livemcp`:
 
 ### Antigravity
 

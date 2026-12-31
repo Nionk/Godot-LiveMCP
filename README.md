@@ -16,12 +16,12 @@ Python Companion Server (`godot-livemcp` via `uvx`)
     |-- Embedded Live Web Viewer (`aiohttp` on 127.0.0.1:8765, ephemeral fallback)
     |
     | Authenticated WebSocket on 127.0.0.1:<port>
-    | JSON-RPC 2.0 text + GAV1 little-endian binary JPEG frames
+    | JSON-RPC 2.0 text + GAV1/GAV2 little-endian binary JPEG frames
     v
 Godot 4.4+ Runtime Bridge Addon (`addons/godot_livemcp`)
     |-- bridge_entry.gd (tiny inert Release stub; dynamically loads bridge in debug)
-    |-- agent_bridge.gd (PROCESS_MODE_ALWAYS coordinator)
-    |-- ws_server.gd (auth handshake, 4 MiB outbound, 512 KiB backpressure)
+    |-- agent_bridge.gd (PROCESS_MODE_ALWAYS coordinator, SimClock, PrePhysicsGate)
+    |-- ws_server.gd (auth handshake + rate-limit, 16 MiB outbound, immediate poll flush)
     |-- session_discovery.gd (atomic PID session manifest writer)
     |-- view_rig.gd (main + detached 3D/2D SubViewport, dual Agent/Peek configs)
     |-- input_driver.gd (tick-accurate actions, keys, 3-tier mouse, sequences)
@@ -42,7 +42,13 @@ Godot 4.4+ Runtime Bridge Addon (`addons/godot_livemcp`)
 
 ### 2. Configure your MCP client
 
-Add `godot-livemcp` to your MCP client directly from GitHub via `uvx` (works immediately without PyPI):
+For fastest startup (`< 1-2 s` per session; avoids `20-40 s` cold `uvx --from git+...` git fetch/build overhead), install once with `uv tool install`:
+
+```powershell
+uv tool install git+https://github.com/Nionk/Godot-LiveMCP.git
+```
+
+Then register `"command": "godot-livemcp"` in your MCP config. Alternatively, run directly via `uvx` without pre-installing:
 
 ```json
 {
@@ -133,7 +139,7 @@ The companion serves a zero-build, token-driven dark studio viewer from `server/
 - [MCP Client Setup and CLI Guide](docs/clients.md): copy-paste configs (GitHub `uvx`, PyPI `uvx`, and local clone) for Antigravity, Claude Code, Cursor, and Windsurf, CLI flags, and `GODOT_BIN` discovery.
 - [Agent Playbook](docs/agent-guide.md): operational guide and JSON recipes for AI agents (continuous movement, 3D/2D camera zoom, 9:16 checks, deterministic `step_ticks`, `paused_by_user` protocol, and `CLAUDE.md`/`GEMINI.md` snippet).
 - [Drop-in Agent Skill](docs/skills/godot-livemcp/SKILL.md): ready-to-copy `SKILL.md` for Antigravity and Claude Code skill directories.
-- [Wire Protocol Specification](docs/protocol.md): session discovery manifest schema, WebSocket auth handshake, all JSON-RPC 2.0 methods and error codes, `GAV1` binary frame layout, and Companion Web Server HTTP/WS API.
+- [Wire Protocol Specification](docs/protocol.md): session discovery manifest schema, WebSocket auth handshake, all JSON-RPC 2.0 methods and error codes, `GAV1`/`GAV2` binary frame layout, and Companion Web Server HTTP/WS API.
 - [Addon README](addons/godot_livemcp/README.md): standalone guide packaged inside the Godot Asset Library archive.
 
 ## Local Development and Verification
