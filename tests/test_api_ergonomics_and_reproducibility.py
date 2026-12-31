@@ -341,6 +341,68 @@ async def test_bootstrap_observe_set_view_capture_and_compact_apis(
         assert len(obs["physics_queries"]) == 1
         assert obs["physics_queries"][0]["hit"] is True
 
+        # 3b. Regression: godot_observe merges view_override + preset views even when active view is "main".
+        await mcp.call_tool("godot_set_view", {"view_source": "main"})
+        expected_presets = ["front", "side_right", "top", "three_quarter"]
+        obs_multi_raw = await mcp.call_tool(
+            "godot_observe",
+            {
+                "include_frame": True,
+                "views": expected_presets,
+                "view_override": {
+                    "view_source": "detached_3d",
+                    "camera_mode": "orbit_3d",
+                    "target_path": "/root/Main/Player",
+                    "auto_frame": True,
+                    "width": 320,
+                    "height": 180,
+                },
+                "include_telemetry": True,
+            },
+        )
+        obs_multi_blocks = _tool_blocks(obs_multi_raw)
+        assert len(obs_multi_blocks) == 2
+        assert obs_multi_blocks[0].type == "image"
+        obs_multi = json.loads(obs_multi_blocks[1].text)
+        assert obs_multi["ok"] is True
+        assert obs_multi["view_count"] == 4
+        assert len(obs_multi["frames"]) == 4
+        for frame_info, preset_name in zip(obs_multi["frames"], expected_presets, strict=True):
+            assert frame_info["label"] == preset_name
+            meta = frame_info["meta"]
+            assert meta["view_source"] == "detached_3d", f"Expected detached_3d for {preset_name}, got {meta}"
+            assert meta["camera_mode"] == "orbit_3d", f"Expected orbit_3d for {preset_name}, got {meta}"
+            assert meta["preset"] == preset_name, f"Expected preset={preset_name}, got {meta}"
+
+        # Also verify mixing "main" with a detached_3d preset under a detached_3d view_override.
+        obs_mix_raw = await mcp.call_tool(
+            "godot_observe",
+            {
+                "include_frame": True,
+                "views": ["main", "front"],
+                "view_override": {
+                    "view_source": "detached_3d",
+                    "camera_mode": "orbit_3d",
+                    "target_path": "/root/Main/Player",
+                    "auto_frame": True,
+                    "width": 320,
+                    "height": 180,
+                },
+                "include_telemetry": False,
+            },
+        )
+        obs_mix_blocks = _tool_blocks(obs_mix_raw)
+        assert len(obs_mix_blocks) == 2
+        obs_mix = json.loads(obs_mix_blocks[1].text)
+        assert obs_mix["ok"] is True
+        assert len(obs_mix["frames"]) == 2
+        assert obs_mix["frames"][0]["meta"]["view_source"] == "main"
+        assert obs_mix["frames"][0]["meta"]["camera_mode"] == "game_camera"
+        assert obs_mix["frames"][0]["meta"]["preset"] is None
+        assert obs_mix["frames"][1]["meta"]["view_source"] == "detached_3d"
+        assert obs_mix["frames"][1]["meta"]["camera_mode"] == "orbit_3d"
+        assert obs_mix["frames"][1]["meta"]["preset"] == "front"
+
         # 4. godot_scene_tree compact=True omits empty groups/children/visible:null and shrinks payload.
         tree_compact_raw = await mcp.call_tool(
             "godot_scene_tree",

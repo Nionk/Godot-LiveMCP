@@ -216,6 +216,8 @@ def _normalize_multi_views(
             name = entry.strip()
             if name == "main":
                 spec["view_source"] = "main"
+                spec["camera_mode"] = "game_camera"
+                spec.pop("preset", None)
                 spec["label"] = "main"
             elif name in _ORBIT_PRESET_SET:
                 spec["view_source"] = "detached_3d"

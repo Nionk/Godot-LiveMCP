@@ -1293,11 +1293,30 @@ func _handle_agent_observe(req_id: Variant, params: Dictionary) -> void:
 			return
 		for v_idx: int in range(arr_v.size()):
 			var item_v: Variant = arr_v[v_idx]
-			if item_v is Dictionary:
-				var d_v: Dictionary = item_v as Dictionary
-				var lbl: String = str(d_v.get("label", "view_%d" % (v_idx + 1)))
-				var ov_v: Dictionary = d_v.get("view_override", {}) as Dictionary if (d_v.get("view_override", null) is Dictionary) else {}
-				view_specs.append({"label": lbl, "override": ov_v})
+			if not (item_v is Dictionary):
+				_ws_server.send_error(req_id, ViewRig.ERR_INVALID_VIEW_CONFIG, "INVALID_VIEW_CONFIG: views[%d] must be an object" % v_idx, {"code": "INVALID_VIEW_CONFIG"})
+				return
+			var d_v: Dictionary = (item_v as Dictionary).duplicate(true)
+			var lbl: String = str(d_v.get("label", "")).strip_edges()
+			d_v.erase("label")
+			var ov_v: Dictionary = view_override.duplicate(true)
+			var nested_ov: Variant = d_v.get("view_override", null)
+			d_v.erase("view_override")
+			if nested_ov is Dictionary:
+				for nk: Variant in (nested_ov as Dictionary).keys():
+					ov_v[nk] = (nested_ov as Dictionary)[nk]
+			for fk: Variant in d_v.keys():
+				ov_v[fk] = d_v[fk]
+			if str(ov_v.get("view_source", "")) == "main":
+				ov_v["camera_mode"] = "game_camera"
+				ov_v.erase("preset")
+			if lbl.is_empty():
+				var preset_val: Variant = ov_v.get("preset", null)
+				if preset_val is String and not (preset_val as String).is_empty():
+					lbl = preset_val as String
+				else:
+					lbl = str(ov_v.get("view_source", "view_%d" % (v_idx + 1)))
+			view_specs.append({"label": lbl, "override": ov_v})
 
 	var parsed_track: Dictionary = Telemetry.parse_track_nodes(params.get("track_nodes", null))
 	if not bool(parsed_track.get("ok", false)):
