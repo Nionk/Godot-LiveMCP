@@ -156,7 +156,7 @@ uv run pytest -v
 # Build and validate the Godot Asset Library archive (no stray dist/ artifact)
 uv run python scripts/package_addon.py --verify-only
 
-# Build a clean addon zip in dist/godot-livemcp-addon-v0.1.0.zip
+# Build a clean addon zip in dist/godot-livemcp-addon-v0.2.0.zip
 uv run python scripts/package_addon.py
 
 # Build the Python wheel (includes viewer static assets)

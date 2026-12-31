@@ -9,7 +9,7 @@ import zipfile
 from pathlib import Path, PurePosixPath
 
 ADDON_PREFIX = "addons/godot_livemcp/"
-DEFAULT_OUTPUT_REL = Path("dist") / "godot-livemcp-addon-v0.1.0.zip"
+DEFAULT_OUTPUT_REL = Path("dist") / "godot-livemcp-addon-v0.2.0.zip"
 
 REQUIRED_FILES = (
     f"{ADDON_PREFIX}plugin.cfg",
@@ -183,7 +183,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         "--output",
         type=Path,
         default=None,
-        help="Output zip path (default: dist/godot-livemcp-addon-v0.1.0.zip)",
+        help="Output zip path (default: dist/godot-livemcp-addon-v0.2.0.zip)",
     )
     parser.add_argument(
         "--verify-only",
@@ -199,7 +199,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.verify_only:
         with tempfile.TemporaryDirectory(prefix="godot-livemcp-pkg-") as tmp_dir:
-            temp_zip = Path(tmp_dir) / "godot-livemcp-addon-v0.1.0.zip"
+            temp_zip = Path(tmp_dir) / "godot-livemcp-addon-v0.2.0.zip"
             build_addon_zip(repo_root, temp_zip)
             errors = validate_addon_zip(temp_zip)
             if errors:

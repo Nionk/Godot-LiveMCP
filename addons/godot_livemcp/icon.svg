@@ -55,12 +55,12 @@
     <text x="0" y="0" font-family="'Segoe UI', system-ui, sans-serif" font-size="22" font-weight="600" letter-spacing="0.08em" fill="#b4becc">GODOT</text>
     <text x="0" y="54" font-family="'Segoe UI', system-ui, sans-serif" font-size="52" font-weight="600" letter-spacing="-0.02em" fill="#eef1f5">LiveMCP</text>
     <rect x="0" y="72" width="168" height="4" rx="2" fill="url(#accent-line)" />
-    <text x="0" y="102" font-family="'Cascadia Code', ui-monospace, monospace" font-size="14" fill="#8f98a6">MCP + GAV1 + Viewer</text>
+    <text x="0" y="102" font-family="'Cascadia Code', ui-monospace, monospace" font-size="14" fill="#8f98a6">MCP + GAV2 + Viewer</text>
     <g transform="translate(0, 120)">
       <rect x="0" y="0" width="90" height="24" rx="6" fill="#181d25" stroke="#52565c" stroke-width="1" />
       <text x="45" y="16" text-anchor="middle" font-family="'Cascadia Code', ui-monospace, monospace" font-size="12" fill="#b4becc">Godot 4.4+</text>
       <rect x="100" y="0" width="66" height="24" rx="6" fill="#112b26" stroke="#18c897" stroke-width="1" />
-      <text x="133" y="16" text-anchor="middle" font-family="'Cascadia Code', ui-monospace, monospace" font-size="12" fill="#45e6b8">v0.1.0</text>
+      <text x="133" y="16" text-anchor="middle" font-family="'Cascadia Code', ui-monospace, monospace" font-size="12" fill="#45e6b8">v0.2.0</text>
     </g>
   </g>
 </svg>

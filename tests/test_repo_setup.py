@@ -8,7 +8,7 @@ from pathlib import Path
 def test_package_imports_and_gdignore_present(repo_root: Path) -> None:
     import godot_livemcp
 
-    assert godot_livemcp.__version__ == "0.1.0"
+    assert godot_livemcp.__version__ == "0.2.0"
     for folder in ("server", "tests", "docs"):
         assert (repo_root / folder / ".gdignore").is_file(), f"Missing {folder}/.gdignore"
     assert (repo_root / "project.godot").is_file()

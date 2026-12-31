@@ -88,7 +88,7 @@ def test_addon_zip_meets_godot_asset_library_requirements(
     repo_root: Path, tmp_path: Path
 ) -> None:
     pkg = _load_package_addon_module(repo_root)
-    output_zip = tmp_path / "godot-livemcp-addon-v0.1.0.zip"
+    output_zip = tmp_path / "godot-livemcp-addon-v0.2.0.zip"
 
     built_path = pkg.build_addon_zip(repo_root, output_zip)
     assert built_path == output_zip
